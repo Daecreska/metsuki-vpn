@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, ipcMain, clipboard, nativeImage, session, net: electronNet } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, clipboard, nativeImage, session, net: electronNet, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
@@ -386,11 +386,66 @@ try {
 `;
 }
 
+const REG_INET_PATH = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+const REG_RUNONCE_PATH = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce';
+const RUNONCE_VALUE_NAME = 'SutemiProxyCleanup';
+
+function runRegSync(args) {
+  return execFileSync('reg.exe', args, { windowsHide: true, timeout: 2000, encoding: 'utf8' });
+}
+
+function setRunOnceProxyCleanupSync(backup) {
+  if (process.platform !== 'win32') return;
+  try {
+    const enableVal = backup && typeof backup.ProxyEnable === 'number' ? backup.ProxyEnable : 0;
+    if (enableVal !== 0) {
+      // Preserve custom pre-existing user proxy settings instead of overwriting them on boot
+      runRegSync(['delete', REG_RUNONCE_PATH, '/v', RUNONCE_VALUE_NAME, '/f']);
+      return;
+    }
+    const cmd =
+      'cmd.exe /c reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings" /v ProxyEnable /t REG_DWORD /d 0 /f >nul 2>&1 & ' +
+      'reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings" /v ProxyServer /f >nul 2>&1 & ' +
+      'reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings" /v ProxyOverride /f >nul 2>&1';
+    runRegSync(['add', REG_RUNONCE_PATH, '/v', RUNONCE_VALUE_NAME, '/t', 'REG_SZ', '/d', cmd, '/f']);
+  } catch (_) {}
+}
+
+function clearRunOnceProxyCleanupSync() {
+  if (process.platform !== 'win32') return;
+  try {
+    runRegSync(['delete', REG_RUNONCE_PATH, '/v', RUNONCE_VALUE_NAME, '/f']);
+  } catch (_) {}
+}
+
+function restoreProxyViaRegSync(backup) {
+  const enableVal = backup && typeof backup.ProxyEnable === 'number' ? backup.ProxyEnable : 0;
+  const serverValue = backup && backup.ProxyServer ? String(backup.ProxyServer) : '';
+  const overrideValue = backup && backup.ProxyOverride ? String(backup.ProxyOverride) : '';
+
+  runRegSync(['add', REG_INET_PATH, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', String(enableVal), '/f']);
+
+  if (serverValue) {
+    runRegSync(['add', REG_INET_PATH, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', serverValue, '/f']);
+  } else {
+    try { runRegSync(['delete', REG_INET_PATH, '/v', 'ProxyServer', '/f']); } catch (_) {}
+  }
+
+  if (overrideValue) {
+    runRegSync(['add', REG_INET_PATH, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', overrideValue, '/f']);
+  } else {
+    try { runRegSync(['delete', REG_INET_PATH, '/v', 'ProxyOverride', '/f']); } catch (_) {}
+  }
+
+  clearRunOnceProxyCleanupSync();
+}
+
 async function enableSystemProxy(endpoint) {
   if (process.platform !== 'win32') return;
   assertValidEndpoint(endpoint);
   const saved = readUiState();
-  if (!saved.backupProxy) {
+  let backup = saved.backupProxy;
+  if (!backup) {
     const readPs = `
 $p = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
 $item = Get-ItemProperty -Path $p -ErrorAction SilentlyContinue
@@ -400,18 +455,21 @@ $item = Get-ItemProperty -Path $p -ErrorAction SilentlyContinue
   ProxyOverride = if ($null -ne $item.ProxyOverride) { [string]$item.ProxyOverride } else { $null }
 } | ConvertTo-Json -Compress
 `;
-    let backup;
     try {
       const out = await runPowerShell(readPs);
       const parsed = JSON.parse((out || '').trim());
       if (!parsed || typeof parsed !== 'object' || typeof parsed.ProxyEnable !== 'number') {
         throw new Error('Unexpected Windows proxy registry response');
       }
-      backup = {
-        ProxyEnable: parsed.ProxyEnable,
-        ProxyServer: parsed.ProxyServer || null,
-        ProxyOverride: parsed.ProxyOverride || null
-      };
+      // Guard against capturing our own stale endpoint from an earlier unexpected shutdown
+      const isSelfProxy = parsed.ProxyEnable === 1 && String(parsed.ProxyServer || '').trim() === endpoint;
+      backup = isSelfProxy
+        ? { ProxyEnable: 0, ProxyServer: null, ProxyOverride: null }
+        : {
+            ProxyEnable: parsed.ProxyEnable,
+            ProxyServer: parsed.ProxyServer || null,
+            ProxyOverride: parsed.ProxyOverride || null
+          };
     } catch (err) {
       throw new Error('Cannot enable System Proxy: failed to back up Windows proxy settings (' + err.message + ')');
     }
@@ -419,6 +477,8 @@ $item = Get-ItemProperty -Path $p -ErrorAction SilentlyContinue
   } else {
     writeUiState({ proxyActiveByUs: true }, { strict: true });
   }
+
+  setRunOnceProxyCleanupSync(backup);
 
   const dllPath = path.join(path.dirname(getPaths().stateFile), 'SutemiWinInet.dll');
   const env = {
@@ -491,6 +551,7 @@ async function restoreSystemProxy({ throwOnError = false } = {}) {
   if (process.platform !== 'win32') return { ok: true, restored: false };
   const saved = readUiState();
   if (!saved.proxyActiveByUs && !systemProxyActive) {
+    clearRunOnceProxyCleanupSync();
     return { ok: true, restored: false };
   }
 
@@ -499,6 +560,7 @@ async function restoreSystemProxy({ throwOnError = false } = {}) {
     try {
       const restoreSpec = buildRestoreProxyPs(saved.backupProxy);
       await runPowerShell(restoreSpec.script, false, restoreSpec.env);
+      clearRunOnceProxyCleanupSync();
       systemProxyActive = false;
       writeUiState({ proxyActiveByUs: false, backupProxy: null }, { strict: true });
       addLog('Windows System Proxy restored');
@@ -508,6 +570,17 @@ async function restoreSystemProxy({ throwOnError = false } = {}) {
       addLog(`Windows System Proxy restore attempt ${attempt} failed: ${err.message}`);
       if (attempt < 2) await sleep(250);
     }
+  }
+
+  // Fallback to fast native reg.exe restore if PowerShell failed
+  try {
+    restoreProxyViaRegSync(saved.backupProxy);
+    systemProxyActive = false;
+    writeUiState({ proxyActiveByUs: false, backupProxy: null });
+    addLog('Windows System Proxy restored via reg.exe fallback');
+    return { ok: true, restored: true };
+  } catch (regErr) {
+    lastErr = regErr;
   }
 
   systemProxyActive = true;
@@ -522,18 +595,38 @@ function restoreSystemProxySync() {
   if (process.platform !== 'win32') return { ok: true, restored: false };
   const saved = readUiState();
   if (!saved.proxyActiveByUs && !systemProxyActive) {
+    clearRunOnceProxyCleanupSync();
     return { ok: true, restored: false };
   }
+  // Write registry synchronously FIRST via native reg.exe (~15ms, survives Windows shutdown)
   try {
-    const restoreSpec = buildRestoreProxyPs(saved.backupProxy);
-    runPowerShell(restoreSpec.script, true, restoreSpec.env);
+    restoreProxyViaRegSync(saved.backupProxy);
     systemProxyActive = false;
     writeUiState({ proxyActiveByUs: false, backupProxy: null });
-    return { ok: true, restored: true };
-  } catch (err) {
-    systemProxyActive = true;
-    return { ok: false, restored: false, error: err.message };
+  } catch (regErr) {
+    try {
+      const restoreSpec = buildRestoreProxyPs(saved.backupProxy);
+      runPowerShell(restoreSpec.script, true, restoreSpec.env);
+      clearRunOnceProxyCleanupSync();
+      systemProxyActive = false;
+      writeUiState({ proxyActiveByUs: false, backupProxy: null });
+      return { ok: true, restored: true };
+    } catch (psErr) {
+      systemProxyActive = true;
+      return { ok: false, restored: false, error: regErr.message || psErr.message };
+    }
   }
+  // Best-effort WinInet refresh notification (non-fatal if Windows is already shutting down)
+  try {
+    const env = { SUTEMI_WININET_DLL: path.join(path.dirname(getPaths().stateFile), 'SutemiWinInet.dll') };
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', buildWinInetRefreshPs()], {
+      windowsHide: true,
+      timeout: 1500,
+      encoding: 'utf8',
+      env
+    });
+  } catch (_) {}
+  return { ok: true, restored: true };
 }
 
 function parseCtlOutput(stdout) {
@@ -3589,6 +3682,7 @@ async function startEngine() {
 }
 
 async function stopEngineGracefully() {
+  restoreSystemProxySync();
   await cancelActiveLatencyScan(true).catch(() => {});
   const proxyRes = await restoreSystemProxy({ throwOnError: false });
   if (!proxyRes.ok) {
@@ -4037,6 +4131,17 @@ function createWindow() {
     }
   });
 
+  // Windows shutdown / logoff / restart (WM_ENDSESSION)
+  mainWindow.on('session-end', () => {
+    isQuitting = true;
+    cleaningUp = true;
+    restoreSystemProxySync();
+    if (throneProcess) {
+      try { throneProcess.kill(); } catch (_) {}
+      throneProcess = null;
+    }
+  });
+
   if (!tray) {
     tray = new Tray(icon);
     tray.on('double-click', () => {
@@ -4333,9 +4438,23 @@ if (!gotLock) {
     registerIpc();
     createWindow();
     runExclusive(() => startEngine()).catch(err => addLog('Startup error: ' + err.message));
+
+    if (powerMonitor && typeof powerMonitor.on === 'function') {
+      powerMonitor.on('shutdown', () => {
+        isQuitting = true;
+        cleaningUp = true;
+        restoreSystemProxySync();
+        if (throneProcess) {
+          try { throneProcess.kill(); } catch (_) {}
+          throneProcess = null;
+        }
+      });
+    }
   });
 
   app.on('before-quit', async event => {
+    // Synchronously restore proxy BEFORE any async wait so OS shutdown cannot leave proxy stuck
+    restoreSystemProxySync();
     if (cleaningUp) return;
     if (throneProcess || systemProxyActive || readUiState().proxyActiveByUs) {
       event.preventDefault();
@@ -4352,11 +4471,16 @@ if (!gotLock) {
     }
   });
 
+  app.on('will-quit', () => {
+    restoreSystemProxySync();
+  });
+
   app.on('window-all-closed', () => {
     if (isQuitting) app.quit();
   });
 
   const handleTermSignal = () => {
+    restoreSystemProxySync();
     if (cleaningUp) return;
     cleaningUp = true;
     isQuitting = true;
@@ -4369,4 +4493,9 @@ if (!gotLock) {
   };
   process.on('SIGINT', handleTermSignal);
   process.on('SIGTERM', handleTermSignal);
+  process.on('SIGHUP', handleTermSignal);
+  process.on('SIGBREAK', handleTermSignal);
+  process.on('exit', () => {
+    restoreSystemProxySync();
+  });
 }

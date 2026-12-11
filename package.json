@@ -2,45 +2,17 @@
   "name": "sutemi",
   "version": "1.0.0",
   "description": "Modern Windows desktop UI for the official Throne headless engine",
-  "main": "src/main.js",
+  "main": "server.js",
   "author": "Local",
   "license": "MIT",
   "scripts": {
-    "start": "electron .",
-    "dist": "electron-builder --win nsis"
+    "dev": "node server.js",
+    "start": "node server.js",
+    "build": "node --check server.js && node --check src/web-bridge.js && node --check src/renderer.js",
+    "lint": "node --check server.js && node --check src/web-bridge.js && node --check src/renderer.js"
   },
-  "devDependencies": {
-    "electron": "^40.0.0",
-    "electron-builder": "^26.0.12"
+  "dependencies": {
+    "express": "^5.3.0"
   },
-  "build": {
-    "appId": "local.throneui.desktop",
-    "productName": "sutemi",
-    "asar": true,
-    "directories": {
-      "output": "dist"
-    },
-    "files": [
-      "src/**/*",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "runtime",
-        "to": "runtime",
-        "filter": ["**/*"]
-      }
-    ],
-    "win": {
-      "target": ["nsis"],
-      "artifactName": "sutemi-setup-${version}.${ext}"
-    },
-    "nsis": {
-      "oneClick": false,
-      "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
-    }
-  }
+  "devDependencies": {}
 }
