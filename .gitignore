@@ -1,0 +1,21 @@
+# Dependencies & JS build output
+node_modules/
+dist/
+
+# Rust / Tauri build artifacts (keep src-tauri/src, icons, capabilities tracked)
+src-tauri/target/
+
+# Local runtime state, databases, and keys (do not ignore runtime/ binaries or src-tauri/)
+data/ui-state.json
+data/throne/*.db
+data/throne/*.db-shm
+data/throne/*.db-wal
+data/throne/config/*.db
+data/throne/config/*.db-shm
+data/throne/config/*.db-wal
+data/throne/config/api.key
+data/throne/config/headless-state.json
+
+# Environment & logs
+.env
+*.log

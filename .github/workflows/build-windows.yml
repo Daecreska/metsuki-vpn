@@ -1,0 +1,155 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (Tauri v2)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install npm dependencies & validate JS syntax
+        shell: pwsh
+        run: |
+          if (Test-Path package-lock.json) {
+            npm ci
+          } else {
+            npm install --no-audit --no-fund
+          }
+          if ($LASTEXITCODE -ne 0) { throw "npm dependency installation failed with exit code $LASTEXITCODE" }
+
+          node --check server.js
+          if ($LASTEXITCODE -ne 0) { throw "node --check server.js failed" }
+
+          node --check src/web-bridge.js
+          if ($LASTEXITCODE -ne 0) { throw "node --check src/web-bridge.js failed" }
+
+          node --check src/renderer.js
+          if ($LASTEXITCODE -ne 0) { throw "node --check src/renderer.js failed" }
+
+      - name: Setup Rust stable toolchain & Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Ensure Throne & thronectl Windows binaries in runtime/
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          $Root = (Get-Location).Path
+          $ThroneDir = Join-Path $Root "runtime\throne"
+          $CliDir = Join-Path $Root "runtime\bin"
+          $TempDir = Join-Path $env:RUNNER_TEMP ("sutemi-runtime-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $ThroneDir, $CliDir, $TempDir | Out-Null
+
+          function Get-GitHubReleaseAsset([string]$Repo, [string]$Tag, [string]$Pattern, [string]$Destination) {
+            $api = if ($Tag) {
+              "https://api.github.com/repos/$Repo/releases/tags/$Tag"
+            } else {
+              "https://api.github.com/repos/$Repo/releases/latest"
+            }
+            $apiHeaders = @{
+              "Accept"     = "application/vnd.github+json"
+              "User-Agent" = "Sutemi-CI-Builder"
+            }
+            if ($env:GH_TOKEN) {
+              $apiHeaders["Authorization"] = "Bearer $($env:GH_TOKEN)"
+            }
+
+            $release = Invoke-RestMethod -Uri $api -Headers $apiHeaders
+            $asset = $release.assets | Where-Object { $_.name -match $Pattern } | Select-Object -First 1
+            if (-not $asset) {
+              $names = ($release.assets | ForEach-Object { $_.name }) -join "`n - "
+              throw "No matching ZIP asset for pattern '$Pattern' in $Repo ($($release.tag_name)). Available assets:`n - $names"
+            }
+            Write-Host ("Downloading " + $asset.name + " (" + [math]::Round($asset.size / 1MB, 1) + " MB)...")
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $Destination -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
+          }
+
+          function Expand-ExeFromZip([string]$ZipPath, [string]$TargetDir, [string]$ExeName) {
+            $extract = Join-Path $TempDir ([guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Force -Path $extract | Out-Null
+            Expand-Archive -LiteralPath $ZipPath -DestinationPath $extract -Force
+            $found = Get-ChildItem -Path $extract -Filter $ExeName -File -Recurse | Select-Object -First 1
+            if (-not $found) {
+              throw "$ExeName was not found inside $ZipPath"
+            }
+            Copy-Item -Path (Join-Path $found.DirectoryName "*") -Destination $TargetDir -Recurse -Force
+          }
+
+          try {
+            $throneExe = Join-Path $ThroneDir "Throne.exe"
+            if (-not (Test-Path $throneExe)) {
+              Write-Host "Downloading official Throne 1.4.1 (Windows x64)..."
+              $throneZip = Join-Path $TempDir "throne.zip"
+              Get-GitHubReleaseAsset "throneproj/Throne" "1.4.1" '(?i)windows(?!.*legacy)(?!.*arm64).*(amd64|x64|64)\.zip$' $throneZip
+              Expand-ExeFromZip $throneZip $ThroneDir "Throne.exe"
+            } else {
+              Write-Host "Throne.exe already present in runtime\throne"
+            }
+
+            $ctlExe = Join-Path $CliDir "thronectl.exe"
+            if (-not (Test-Path $ctlExe)) {
+              Write-Host "Downloading latest official thronectl (Windows amd64)..."
+              $cliZip = Join-Path $TempDir "thronectl.zip"
+              Get-GitHubReleaseAsset "throneproj/Throne-api" "" '(?i)windows(?!.*arm64).*(amd64|x64)\.zip$' $cliZip
+              Expand-ExeFromZip $cliZip $CliDir "thronectl.exe"
+            } else {
+              Write-Host "thronectl.exe already present in runtime\bin"
+            }
+
+            if (-not (Test-Path $throneExe)) { throw "Missing required binary: $throneExe" }
+            if (-not (Test-Path $ctlExe)) { throw "Missing required binary: $ctlExe" }
+          }
+          finally {
+            Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Run cargo check & clippy
+        shell: pwsh
+        run: |
+          cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+          if ($LASTEXITCODE -ne 0) { throw "cargo check failed with exit code $LASTEXITCODE" }
+
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with compilation errors (exit code $LASTEXITCODE)" }
+
+      - name: Build Windows NSIS installer (Tauri v2)
+        shell: pwsh
+        run: |
+          npx tauri build --bundles nsis
+          if ($LASTEXITCODE -ne 0) { throw "npx tauri build failed with exit code $LASTEXITCODE" }
+
+      - name: Upload Windows .exe installer and executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: sutemi-windows-x64
+          if-no-files-found: error
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/*.exe
