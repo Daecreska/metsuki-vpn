@@ -1,0 +1,26 @@
+directories:
+  output: dist
+  buildResources: build
+appId: local.throneui.desktop
+productName: Throne UI
+asar: true
+files:
+  - filter:
+      - src/**/*
+      - package.json
+extraResources:
+  - from: runtime
+    to: runtime
+    filter:
+      - '**/*'
+win:
+  target:
+    - nsis
+  artifactName: Throne-UI-Setup-${version}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+electronVersion: 40.10.6

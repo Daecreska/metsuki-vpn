@@ -1,4 +1,4 @@
-# Metsuki
+# Throne UI
 
 A modern, minimalist Electron shell for the official Throne headless engine.
 

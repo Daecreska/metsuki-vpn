@@ -1,0 +1,19 @@
+===== Throne session start =====
+  version   : 1.4.1
+  built     : Nov  6 2026 22:52:33
+  qt        : 6.12.0 (built against 6.12.0)
+  os        : Windows 11 Version 23H2 (kernel 10.0.22631)
+  arch      : x86_64
+  pid       : 10356
+  args      : C:\Users\ScallySavage\Desktop\ThroneUI\runtime\throne\Throne.exe --headless --data-dir C:\Users\ScallySavage\Desktop\ThroneUI\data\throne --no-resume --no-kill-switch
+  log dir   : C:/Users/ScallySavage/Desktop/ThroneUI/data/throne/config/logs
+================================
+2026-11-12 22:29:47.004 [INF] [1e64] HostPresence_win.cpp:166 | host presence: published as Global\ThroneHeadless
+2026-11-12 22:29:47.011 [INF] [1e64] Bootstrap.cpp:398 | appdata mode: yes
+2026-11-12 22:29:47.012 [INF] [1e64] MiniDump.cpp:444 | WER LocalDumps registered for Throne.exe and ThroneCore.exe
+2026-11-12 22:29:47.012 [INF] [1e64] HeadlessMain.cpp:517 | Throne 1.4.1 headless, PID 10356, started by --headless, data dir C:\Users\ScallySavage\Desktop\ThroneUI\data\throne (--data-dir), restart mode exec (not a Windows service; a new Throne process starts), resume off, kill switch overridden, API from the settings, else 127.0.0.1:9095
+2026-11-12 22:29:47.090 [INF] [1e64] HeadlessApi.cpp:250 | [API] Created the key file C:/Users/ScallySavage/Desktop/ThroneUI/data/throne/config/api.key (owner only); Throne --headless --print-connection tells thronectl where to find it.
+2026-11-12 22:29:47.221 [INF] [3dc] | [ui] [API] Listening on 127.0.0.1:9095
+2026-11-12 22:29:47.221 [INF] [1e64] HeadlessApi.cpp:275 | [API] Listening on 127.0.0.1:9095 (source default, key from C:/Users/ScallySavage/Desktop/ThroneUI/data/throne/config/api.key)
+2026-11-12 22:29:47.223 [INF] [1e64] HeadlessRuntime.cpp:247 | [Resume] Off (--no-resume or THRONE_RESUME); the core starts with no profile.
+2026-11-12 22:29:47.297 [INF] [2510] | [ui] sing-box: v1.15.0-alpha.13

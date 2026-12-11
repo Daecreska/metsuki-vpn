@@ -1,0 +1,38 @@
+===== Throne session start =====
+  version   : 1.4.1
+  built     : Nov  6 2026 22:52:33
+  qt        : 6.12.0 (built against 6.12.0)
+  os        : Windows 11 Version 23H2 (kernel 10.0.22631)
+  arch      : x86_64
+  pid       : 10312
+  args      : C:\Users\ScallySavage\Desktop\ThroneUI\runtime\throne\Throne.exe --headless --data-dir C:\Users\ScallySavage\Desktop\ThroneUI\data\throne --no-resume --no-kill-switch
+  log dir   : C:/Users/ScallySavage/Desktop/ThroneUI/data/throne/config/logs
+================================
+2026-11-14 10:04:53.274 [WRN] [2588] | previous session did not shut down cleanly; its log was kept at C:/Users/ScallySavage/Desktop/ThroneUI/data/throne/config/logs/crashed-20261112-222947.log
+2026-11-14 10:04:53.263 [INF] [2588] HostPresence_win.cpp:166 | host presence: published as Global\ThroneHeadless
+2026-11-14 10:04:53.275 [INF] [2588] Bootstrap.cpp:398 | appdata mode: yes
+2026-11-14 10:04:53.275 [INF] [2588] MiniDump.cpp:438 | WER LocalDumps already registered for Throne.exe and ThroneCore.exe; left as is
+2026-11-14 10:04:53.275 [INF] [2588] HeadlessMain.cpp:517 | Throne 1.4.1 headless, PID 10312, started by --headless, data dir C:\Users\ScallySavage\Desktop\ThroneUI\data\throne (--data-dir), restart mode exec (not a Windows service; a new Throne process starts), resume off, kill switch overridden, API from the settings, else 127.0.0.1:9095
+2026-11-14 10:04:53.275 [WRN] [2588] HeadlessMain.cpp:520 | the previous session did not shut down cleanly (a crash, kill -9 or power loss); HEALTH reports previous_crash
+2026-11-14 10:04:53.308 [INF] [b24] | [ui] [API] Listening on 127.0.0.1:9095
+2026-11-14 10:04:53.309 [INF] [2588] HeadlessApi.cpp:275 | [API] Listening on 127.0.0.1:9095 (source default, key from C:/Users/ScallySavage/Desktop/ThroneUI/data/throne/config/api.key)
+2026-11-14 10:04:53.310 [INF] [2588] HeadlessRuntime.cpp:247 | [Resume] Off (--no-resume or THRONE_RESUME); the core starts with no profile.
+2026-11-14 10:04:53.652 [INF] [2a90] | [ui] sing-box: v1.15.0-alpha.13
+2026-11-14 10:04:53.652 [INF] [2a90] | [ui] Xray-core: 26.10.31
+2026-11-14 10:04:53.652 [INF] [2a90] | [ui] Go: go1.27.3
+2026-11-14 10:04:53.653 [INF] [2a90] | [ui] Core Has Successfully Connected to Throne!
+2026-11-14 10:04:53.653 [INF] [2588] CoreSupervisor.cpp:422 | elevated: yes
+2026-11-14 10:04:53.653 [INF] [2588] HeadlessRuntime.cpp:106 | Ready 410 ms after launch: Idle
+2026-11-14 10:05:23.107 [INF] [2588] | [ui] [API] DELETE /v1/connection from 127.0.0.1
+2026-11-14 10:05:23.137 [INF] [2588] | [ui] [API] POST /v1/shutdown from 127.0.0.1
+2026-11-14 10:05:23.139 [INF] [2588] HeadlessRuntime.cpp:446 | EXIT 0: shutdown requested
+2026-11-14 10:05:23.140 [DBG] [2588] ExitController.cpp:36 | prepare for exit...
+2026-11-14 10:05:23.140 [INF] [2588] ExitController.cpp:46 | prepare_exit started, tearing down proxy/tun/core
+2026-11-14 10:05:23.140 [INF] [b24] | [ui] [API] Stopped listening
+2026-11-14 10:05:23.142 [DBG] [2588] ExitController.cpp:68 | Start of data save
+2026-11-14 10:05:23.143 [DBG] [2588] ExitController.cpp:80 | End of data save
+2026-11-14 10:05:23.148 [DBG] [2a90] CoreSupervisor.cpp:557 | Core stated changed to not running
+2026-11-14 10:05:23.148 [ERR] [2a90] CoreSupervisor.cpp:529 | core process error 1: Process crashed
+2026-11-14 10:05:23.148 [ERR] [2a90] | core process exited: code=62097 status=crash (during shutdown)
+2026-11-14 10:05:23.149 [DBG] [2588] ExitController.cpp:63 | prepare exit done!
+2026-11-14 10:05:23.149 [INF] [2588] | ===== Throne session end (clean) =====
