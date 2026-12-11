@@ -9,7 +9,10 @@
     "dev": "node server.js",
     "start": "node server.js",
     "build": "node --check server.js && node --check src/web-bridge.js && node --check src/renderer.js",
-    "lint": "node --check server.js && node --check src/web-bridge.js && node --check src/renderer.js"
+    "lint": "node --check server.js && node --check src/web-bridge.js && node --check src/renderer.js",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
   },
   "dependencies": {
     "express": "^5.3.0"
