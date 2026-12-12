@@ -26,12 +26,15 @@ jobs:
       - name: Install npm dependencies & validate JS syntax
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           if (Test-Path package-lock.json) {
-            npm ci --no-audit --no-fund
-          } else {
-            npm install --no-audit --no-fund
+            Remove-Item -Force package-lock.json
           }
+          npm install --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { throw "npm dependency installation failed with exit code $LASTEXITCODE" }
+
+          npx tauri --version
+          if ($LASTEXITCODE -ne 0) { throw "Tauri CLI verification failed with exit code $LASTEXITCODE" }
 
           npm run lint
           if ($LASTEXITCODE -ne 0) { throw "JS syntax validation failed" }
@@ -86,10 +89,10 @@ jobs:
 
           try {
             $singBoxExe = Join-Path $CoreDir "sing-box.exe"
-            $sbTag = "latest"
+            $sbTag = "v1.11.15"
             if (-not (Test-Path $singBoxExe)) {
               $sbZip = Join-Path $TempDir "sing-box.zip"
-              $sbTag = Get-GitHubReleaseAsset "SagerNet/sing-box" "" '(?i)sing-box-.*-windows-amd64\.zip$' $sbZip
+              $sbTag = Get-GitHubReleaseAsset "SagerNet/sing-box" "v1.11.15" '(?i)sing-box-.*-windows-amd64\.zip$' $sbZip
               $sbExtract = Join-Path $TempDir "sb"
               Expand-Archive -LiteralPath $sbZip -DestinationPath $sbExtract -Force
               $found = Get-ChildItem -Path $sbExtract -Filter "sing-box.exe" -File -Recurse | Select-Object -First 1
@@ -100,6 +103,9 @@ jobs:
                 Copy-Item -LiteralPath $lic.FullName -Destination (Join-Path $CoreDir "LICENSE-sing-box.txt") -Force
               }
             }
+
+            & $singBoxExe version
+            if ($LASTEXITCODE -ne 0) { throw "sing-box.exe failed self-check" }
 
             $wintunDll = Join-Path $CoreDir "wintun.dll"
             if (-not (Test-Path $wintunDll)) {
@@ -137,6 +143,7 @@ jobs:
       - name: Run cargo check & clippy
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           cargo check --manifest-path src-tauri/Cargo.toml --all-targets
           if ($LASTEXITCODE -ne 0) { throw "cargo check failed with exit code $LASTEXITCODE" }
 
@@ -146,6 +153,7 @@ jobs:
       - name: Build Windows NSIS installer (Tauri v2)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           npx tauri build --bundles nsis
           if ($LASTEXITCODE -ne 0) { throw "npx tauri build failed with exit code $LASTEXITCODE" }
 
@@ -157,7 +165,11 @@ jobs:
           if ($nsiText -notmatch "sing-box\.exe") {
             throw "NSIS installer script does not include sing-box.exe! Check bundle.resources in src-tauri/tauri.conf.json."
           }
-          Write-Host "Verified sing-box.exe is bundled inside $($nsi.FullName)."
+          $exe = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) {
+            throw "NSIS installer .exe was not generated under src-tauri\target\release\bundle\nsis"
+          }
+          Write-Host "Verified sing-box.exe is bundled inside $($nsi.FullName) -> $($exe.Name)."
 
       - name: Upload Windows NSIS installer (.exe)
         uses: actions/upload-artifact@v4

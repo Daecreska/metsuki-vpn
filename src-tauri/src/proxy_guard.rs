@@ -15,7 +15,7 @@ pub fn backup_file_path() -> PathBuf {
 #[cfg(windows)]
 mod win_impl {
     use super::*;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
     use windows_sys::Win32::Networking::WinInet::{
         InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
     };
@@ -29,8 +29,8 @@ mod win_impl {
 
     fn notify_wininet() {
         unsafe {
-            let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null(), 0);
-            let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null(), 0);
+            let _ = InternetSetOptionW(null(), INTERNET_OPTION_SETTINGS_CHANGED, null(), 0);
+            let _ = InternetSetOptionW(null(), INTERNET_OPTION_REFRESH, null(), 0);
         }
     }
 

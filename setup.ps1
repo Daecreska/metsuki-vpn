@@ -73,9 +73,9 @@ try {
     $singBoxExe = Join-Path $CoreDir "sing-box.exe"
     $singBoxTag = "installed"
     if (-not (Test-Path $singBoxExe)) {
-        Write-Step "Downloading official sing-box (Windows amd64)"
+        Write-Step "Downloading official sing-box v1.11.15 (Windows amd64)"
         $sbZip = Join-Path $TempDir "sing-box.zip"
-        $meta = Get-GitHubReleaseAsset "SagerNet/sing-box" "" '(?i)sing-box-.*-windows-amd64\.zip$' $sbZip
+        $meta = Get-GitHubReleaseAsset "SagerNet/sing-box" "v1.11.15" '(?i)sing-box-.*-windows-amd64\.zip$' $sbZip
         $singBoxTag = $meta.Tag
         $lic = Copy-FileFromZip $sbZip "sing-box.exe" $singBoxExe
         if ($lic) {
