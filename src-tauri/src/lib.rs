@@ -15,14 +15,14 @@ pub mod types;
 use crate::config_builder::{build_singbox_config, build_xray_config, compute_standby_pool};
 use crate::core_manager::{
     build_local_api_client, detect_core_version, generate_session_secret, pick_free_port,
-    push_log, spawn_core_process, wait_for_core_ready, RunningCore,
+    push_log, spawn_core_process, validate_singbox_config, wait_for_core_ready, RunningCore,
 };
 use crate::proxy_guard::{
     disable_system_proxy, enable_system_proxy, install_console_ctrl_handler,
     recover_stale_proxy_on_startup, restore_proxy_emergency_sync,
 };
 use crate::state::{
-    builtin_sources, load_persisted_state, save_persisted_state, SutemiPaths,
+    builtin_sources, load_persisted_state, save_persisted_state, write_json_atomic, SutemiPaths,
 };
 use crate::types::{
     CoreKind, EngineMeta, FullSnapshot, LiveStats, PersistedState, SmartSubMeta, TunnelStatus,
@@ -288,7 +288,7 @@ impl SharedEngine {
         let clash_port = pick_free_port()?;
         let clash_secret = generate_session_secret();
 
-        let (config_json, standby_ids) = match actual_kind {
+        let (mut config_json, mut standby_ids) = match actual_kind {
             CoreKind::SingBox => build_singbox_config(
                 &profiles,
                 profile_id,
@@ -304,6 +304,48 @@ impl SharedEngine {
                 (cfg, standby)
             }
         };
+
+        if actual_kind == CoreKind::SingBox {
+            write_json_atomic(&self.paths.runtime_config_file, &config_json)?;
+            if let Err(first_err) =
+                validate_singbox_config(&bin_path, &self.paths.runtime_config_file).await
+            {
+                if !standby_ids.is_empty() {
+                    push_log(
+                        &self.logs,
+                        format!(
+                            "Standby pool config check failed ({first_err}); falling back to selected server only"
+                        ),
+                    );
+                    let single_slice = std::slice::from_ref(&target);
+                    let (single_cfg, _) = build_singbox_config(
+                        single_slice,
+                        profile_id,
+                        &prefs,
+                        mixed_port,
+                        clash_port,
+                        &clash_secret,
+                        want_tun,
+                    )?;
+                    write_json_atomic(&self.paths.runtime_config_file, &single_cfg)?;
+                    if let Err(single_err) =
+                        validate_singbox_config(&bin_path, &self.paths.runtime_config_file).await
+                    {
+                        return Err(format!(
+                            "Selected server '{}' has an invalid sing-box config: {single_err}",
+                            target.name
+                        ));
+                    }
+                    config_json = single_cfg;
+                    standby_ids.clear();
+                } else {
+                    return Err(format!(
+                        "Selected server '{}' has an invalid sing-box config: {first_err}",
+                        target.name
+                    ));
+                }
+            }
+        }
 
         push_log(
             &self.logs,
@@ -331,7 +373,7 @@ impl SharedEngine {
         )?;
 
         let client = build_local_api_client();
-        if let Err(e) = wait_for_core_ready(&mut running, &client, 7000).await {
+        if let Err(e) = wait_for_core_ready(&mut running, &client, &self.logs, 7000).await {
             running.stop().await;
             if want_tun {
                 return Err(format!(

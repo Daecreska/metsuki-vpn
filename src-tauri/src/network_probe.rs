@@ -1,5 +1,5 @@
 use crate::ai_radar::{fetch_exit_ip_info, measure_tunnel_speed};
-use crate::config_builder::{build_probe_singbox_config, node_tag};
+use crate::config_builder::{build_probe_singbox_config, node_tag, prepare_outbound};
 use crate::core_manager::{
     build_local_api_client, clash_switch_selector, clash_test_delay, generate_session_secret,
     pick_free_port, spawn_core_process, wait_for_core_ready,
@@ -91,7 +91,7 @@ where
             Arc::clone(&logs),
         )?;
 
-        if let Err(e) = wait_for_core_ready(&mut probe_core, &client, 5000).await {
+        if let Err(e) = wait_for_core_ready(&mut probe_core, &client, &logs, 5000).await {
             probe_core.stop().await;
             let _ = std::fs::remove_file(&probe_cfg_path);
             return Err(format!("Probe engine failed to start: {e}"));
@@ -235,10 +235,10 @@ pub async fn race_top_candidates(
         0,
         clash_port,
         secret.clone(),
-        logs,
+        Arc::clone(&logs),
     )?;
 
-    if let Err(e) = wait_for_core_ready(&mut probe_core, &client, 4500).await {
+    if let Err(e) = wait_for_core_ready(&mut probe_core, &client, &logs, 4500).await {
         probe_core.stop().await;
         let _ = std::fs::remove_file(&cfg_path);
         return Err(format!("Connection Racing probe failed: {e}"));
@@ -319,9 +319,7 @@ where
         "default": node_tags[0]
     }));
     for p in &targets {
-        let mut o = p.singbox_outbound.as_object().cloned().unwrap_or_default();
-        o.insert("tag".into(), json!(node_tag(p.id)));
-        outbounds.push(serde_json::Value::Object(o));
+        outbounds.push(prepare_outbound(p, false));
     }
     outbounds.push(json!({ "type": "direct", "tag": "direct" }));
 
@@ -359,10 +357,10 @@ where
         mixed_port,
         clash_port,
         secret.clone(),
-        logs,
+        Arc::clone(&logs),
     )?;
 
-    if let Err(e) = wait_for_core_ready(&mut probe_core, &client, 5000).await {
+    if let Err(e) = wait_for_core_ready(&mut probe_core, &client, &logs, 5000).await {
         probe_core.stop().await;
         let _ = std::fs::remove_file(&cfg_path);
         return Err(format!("Speed & IP probe failed to start: {e}"));

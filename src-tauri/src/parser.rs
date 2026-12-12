@@ -193,17 +193,38 @@ fn parse_vless(uri: &str) -> Option<ParsedNode> {
     }
 
     let q = query_map(&url);
-    let security = q.get("security").map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "none".into());
-    let net_type = q.get("type").cloned().unwrap_or_else(|| "tcp".into());
+    let encryption = q
+        .get("encryption")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "none".into());
+    if !encryption.is_empty() && encryption != "none" {
+        return None;
+    }
+
+    let security = q
+        .get("security")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "none".into());
+    let net_type = q
+        .get("type")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tcp".into());
     let sni = q
         .get("sni")
         .or_else(|| q.get("servername"))
-        .cloned()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| host.clone());
-    let fp = q.get("fp").cloned().unwrap_or_else(|| "chrome".into());
-    let flow = q.get("flow").cloned().unwrap_or_default();
-    let pbk = q.get("pbk").cloned().unwrap_or_default();
-    let sid = q.get("sid").cloned().unwrap_or_default();
+    let fp = crate::config_builder::normalize_utls_fingerprint(
+        q.get("fp").map(|s| s.as_str()).unwrap_or("chrome"),
+    );
+    let raw_flow = q.get("flow").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+    let pbk = q.get("pbk").map(|s| s.trim().to_string()).unwrap_or_default();
+    let sid = crate::config_builder::sanitize_reality_short_id(
+        q.get("sid").map(|s| s.as_str()).unwrap_or(""),
+    );
     let alpn_raw = q.get("alpn").cloned().unwrap_or_default();
     let insecure = matches!(
         q.get("allowinsecure")
@@ -215,13 +236,22 @@ fn parse_vless(uri: &str) -> Option<ParsedNode> {
     let ws_host = q.get("host").map(|s| percent_decode(s)).unwrap_or_default();
     let svc_name = q.get("servicename").map(|s| percent_decode(s)).unwrap_or_default();
 
+    if security == "reality" && pbk.is_empty() {
+        return None;
+    }
+
+    let transport = build_transport(&net_type, &path, &ws_host, &svc_name);
+
     let mut out = Map::new();
     out.insert("type".into(), json!("vless"));
     out.insert("server".into(), json!(host));
     out.insert("server_port".into(), json!(port));
     out.insert("uuid".into(), json!(uuid));
-    if !flow.is_empty() {
-        out.insert("flow".into(), json!(flow));
+    if (security == "tls" || security == "reality")
+        && transport.is_none()
+        && (raw_flow == "xtls-rprx-vision" || raw_flow == "xtls-rprx-vision-udp443")
+    {
+        out.insert("flow".into(), json!("xtls-rprx-vision"));
     }
     out.insert("packet_encoding".into(), json!("xudp"));
 
@@ -234,9 +264,7 @@ fn parse_vless(uri: &str) -> Option<ParsedNode> {
         if insecure && security != "reality" {
             tls.insert("insecure".into(), json!(true));
         }
-        if !fp.is_empty() {
-            tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
-        }
+        tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
         if !alpn_raw.is_empty() {
             let alpns: Vec<String> = alpn_raw
                 .split(',')
@@ -247,7 +275,7 @@ fn parse_vless(uri: &str) -> Option<ParsedNode> {
                 tls.insert("alpn".into(), json!(alpns));
             }
         }
-        if security == "reality" && !pbk.is_empty() {
+        if security == "reality" {
             tls.insert(
                 "reality".into(),
                 json!({
@@ -260,7 +288,7 @@ fn parse_vless(uri: &str) -> Option<ParsedNode> {
         out.insert("tls".into(), Value::Object(tls));
     }
 
-    if let Some(tr) = build_transport(&net_type, &path, &ws_host, &svc_name) {
+    if let Some(tr) = transport {
         out.insert("transport".into(), tr);
     }
 
@@ -469,6 +497,12 @@ fn parse_shadowsocks(uri: &str) -> Option<ParsedNode> {
         let h = parsed_hp.host_str()?.trim_matches(|c| c == '[' || c == ']').to_string();
         let pt = parsed_hp.port()?;
         (m.trim().to_string(), p.to_string(), h, pt)
+    };
+
+    let method = if method.eq_ignore_ascii_case("chacha20-poly1305") {
+        "chacha20-ietf-poly1305".to_string()
+    } else {
+        method
     };
 
     if host.is_empty() || is_blocked_host(&host) || !supported_ss_method(&method) {

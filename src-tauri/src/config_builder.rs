@@ -87,17 +87,165 @@ pub fn compute_standby_pool(
     (standby_ids, pool)
 }
 
-fn prepare_outbound(profile: &ServerProfile, strict_tls: bool) -> Value {
+pub fn normalize_utls_fingerprint(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "firefox" => "firefox",
+        "edge" => "edge",
+        "safari" => "safari",
+        "360" => "360",
+        "qq" => "qq",
+        "ios" => "ios",
+        "android" => "android",
+        "random" => "random",
+        "randomized" => "randomized",
+        _ => "chrome",
+    }
+}
+
+pub fn sanitize_reality_short_id(raw: &str) -> String {
+    let hex: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(16)
+        .collect();
+    if hex.len() % 2 == 1 {
+        hex[..hex.len() - 1].to_string()
+    } else {
+        hex
+    }
+}
+
+/// Sanitizes any outbound object (including profiles previously saved in state.json)
+/// so sing-box v1.11 never rejects the entire configuration due to malformed URI parameters.
+pub fn sanitize_singbox_outbound(obj: &mut Map<String, Value>, strict_tls: bool) {
+    let kind = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let has_transport = obj.get("transport").and_then(|v| v.as_object()).is_some();
+
+    // 1. Sanitize TLS / uTLS / Reality
+    let mut tls_enabled = false;
+    if let Some(tls) = obj.get_mut("tls").and_then(|v| v.as_object_mut()) {
+        tls_enabled = tls.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false);
+        if strict_tls {
+            tls.insert("insecure".into(), json!(false));
+        }
+
+        let mut remove_alpn = false;
+        if let Some(alpn_arr) = tls.get_mut("alpn").and_then(|v| v.as_array_mut()) {
+            alpn_arr.retain(|v| v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false));
+            if alpn_arr.is_empty() {
+                remove_alpn = true;
+            }
+        }
+        if remove_alpn {
+            tls.remove("alpn");
+        }
+
+        let reality_enabled = tls
+            .get("reality")
+            .and_then(|r| r.as_object())
+            .and_then(|r| r.get("enabled"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+
+        if reality_enabled {
+            let valid_pbk = tls
+                .get("reality")
+                .and_then(|r| r.get("public_key"))
+                .and_then(|s| s.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !valid_pbk {
+                tls.remove("reality");
+            } else {
+                if let Some(reality) = tls.get_mut("reality").and_then(|r| r.as_object_mut()) {
+                    let raw_sid = reality
+                        .get("short_id")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    reality.insert("short_id".into(), json!(sanitize_reality_short_id(&raw_sid)));
+                }
+                // sing-box requires uTLS to be enabled whenever Reality is enabled
+                let existing_fp = tls
+                    .get("utls")
+                    .and_then(|u| u.get("fingerprint"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("chrome")
+                    .to_string();
+                tls.insert(
+                    "utls".into(),
+                    json!({
+                        "enabled": true,
+                        "fingerprint": normalize_utls_fingerprint(&existing_fp)
+                    }),
+                );
+                tls.remove("insecure");
+            }
+        } else if let Some(utls) = tls.get_mut("utls").and_then(|u| u.as_object_mut()) {
+            let existing_fp = utls
+                .get("fingerprint")
+                .and_then(|s| s.as_str())
+                .unwrap_or("chrome")
+                .to_string();
+            utls.insert(
+                "fingerprint".into(),
+                json!(normalize_utls_fingerprint(&existing_fp)),
+            );
+        }
+    }
+
+    // 2. Protocol-specific fixes
+    match kind.as_str() {
+        "vless" => {
+            if let Some(flow_raw) = obj.get("flow").and_then(|v| v.as_str()).map(|s| s.trim().to_string()) {
+                let flow_low = flow_raw.to_ascii_lowercase();
+                if tls_enabled
+                    && !has_transport
+                    && (flow_low == "xtls-rprx-vision" || flow_low == "xtls-rprx-vision-udp443")
+                {
+                    obj.insert("flow".into(), json!("xtls-rprx-vision"));
+                } else {
+                    obj.remove("flow");
+                }
+            }
+        }
+        "shadowsocks" => {
+            if let Some(method) = obj.get("method").and_then(|v| v.as_str()).map(|s| s.trim().to_ascii_lowercase()) {
+                if method == "chacha20-poly1305" {
+                    obj.insert("method".into(), json!("chacha20-ietf-poly1305"));
+                }
+            }
+        }
+        "vmess" => {
+            let valid = matches!(
+                obj.get("security")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "auto" | "none" | "zero" | "aes-128-gcm" | "chacha20-poly1305" | "aes-128-cfb"
+            );
+            if !valid {
+                obj.insert("security".into(), json!("auto"));
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn prepare_outbound(profile: &ServerProfile, strict_tls: bool) -> Value {
     let mut obj = match profile.singbox_outbound.as_object() {
         Some(m) => m.clone(),
         None => Map::new(),
     };
     obj.insert("tag".into(), json!(node_tag(profile.id)));
-    if strict_tls {
-        if let Some(tls) = obj.get_mut("tls").and_then(|v| v.as_object_mut()) {
-            tls.insert("insecure".into(), json!(false));
-        }
-    }
+    sanitize_singbox_outbound(&mut obj, strict_tls);
     Value::Object(obj)
 }
 

@@ -275,9 +275,46 @@ pub fn spawn_core_process(
     })
 }
 
+pub async fn validate_singbox_config(bin_path: &Path, config_path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(bin_path);
+    cmd.arg("check")
+        .arg("-c")
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    match tokio::time::timeout(Duration::from_secs(4), cmd.output()).await {
+        Ok(Ok(out)) => {
+            if out.status.success() {
+                Ok(())
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let detail = stderr
+                    .lines()
+                    .chain(stdout.lines())
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("configuration check failed")
+                    .trim()
+                    .to_string();
+                Err(detail)
+            }
+        }
+        Ok(Err(e)) => Err(format!("Failed to execute sing-box check: {e}")),
+        Err(_) => Err("sing-box config check timed out".into()),
+    }
+}
+
 pub async fn wait_for_core_ready(
     core: &mut RunningCore,
     client: &Client,
+    logs: &Arc<Mutex<VecDeque<String>>>,
     timeout_ms: u64,
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -286,10 +323,25 @@ pub async fn wait_for_core_ready(
 
     while Instant::now() < deadline {
         if !core.is_alive() {
-            return Err(format!(
-                "{} exited immediately on startup. Check Settings -> Logs for details.",
-                core.kind.as_str()
-            ));
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let last_err = logs.lock().ok().and_then(|guard| {
+                guard
+                    .iter()
+                    .rev()
+                    .find(|l| {
+                        let low = l.to_ascii_lowercase();
+                        low.contains("fatal") || low.contains("error") || low.contains("[sing-box]") || low.contains("[xray]")
+                    })
+                    .cloned()
+            });
+            return if let Some(detail) = last_err {
+                Err(format!("{} failed to start: {detail}", core.kind.as_str()))
+            } else {
+                Err(format!(
+                    "{} exited immediately on startup. Check Settings -> Logs for details.",
+                    core.kind.as_str()
+                ))
+            };
         }
 
         match core.kind {
