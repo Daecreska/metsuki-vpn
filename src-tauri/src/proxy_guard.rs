@@ -1,0 +1,264 @@
+use crate::state::{read_json_file, resolve_local_data_dir, write_json_atomic};
+use crate::types::{ProxyBackup, WindowsProxyInspection};
+use chrono::Utc;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const DEFAULT_BYPASS: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local;<local>";
+
+pub fn backup_file_path() -> PathBuf {
+    resolve_local_data_dir()
+        .join("Sutemi")
+        .join("proxy-backup.json")
+}
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Networking::WinInet::{
+        InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
+    };
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+    use winreg::RegKey;
+
+    const INTERNET_SETTINGS_PATH: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    const RUN_ONCE_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
+    const RUN_ONCE_VALUE: &str = "SutemiProxyRecovery";
+
+    fn notify_wininet() {
+        unsafe {
+            let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null(), 0);
+            let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null(), 0);
+        }
+    }
+
+    fn read_current_registry() -> Result<(u32, String, String, String), String> {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key = hkcu
+            .open_subkey_with_flags(INTERNET_SETTINGS_PATH, KEY_READ)
+            .map_err(|e| format!("Cannot read Internet Settings registry: {e}"))?;
+
+        let enable: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+        let server: String = key.get_value("ProxyServer").unwrap_or_default();
+        let override_list: String = key.get_value("ProxyOverride").unwrap_or_default();
+        let auto_url: String = key.get_value("AutoConfigURL").unwrap_or_default();
+        Ok((enable, server, override_list, auto_url))
+    }
+
+    fn register_run_once_recovery() {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let cmd = format!("\"{}\" --recover-proxy", exe.display());
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok((key, _)) = hkcu.create_subkey(RUN_ONCE_PATH) {
+            let _ = key.set_value(RUN_ONCE_VALUE, &cmd);
+        }
+    }
+
+    fn clear_run_once_recovery() {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(key) = hkcu.open_subkey_with_flags(RUN_ONCE_PATH, KEY_WRITE) {
+            let _ = key.delete_value(RUN_ONCE_VALUE);
+        }
+    }
+
+    pub fn enable_system_proxy(backup_path: &Path, endpoint: &str) -> Result<(), String> {
+        let (enable, server, override_list, auto_url) = read_current_registry()?;
+
+        // Only snapshot original user settings if we do not already own an active backup.
+        let existing: Option<ProxyBackup> = read_json_file(backup_path);
+        if existing.is_none() {
+            let backup = ProxyBackup {
+                active_by_sutemi: true,
+                proxy_enable: enable,
+                proxy_server: server,
+                proxy_override: override_list,
+                auto_config_url: auto_url,
+                saved_at: Utc::now().timestamp_millis(),
+                pid: std::process::id(),
+            };
+            write_json_atomic(backup_path, &backup)?;
+        }
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key = hkcu
+            .open_subkey_with_flags(INTERNET_SETTINGS_PATH, KEY_WRITE)
+            .map_err(|e| format!("Cannot write Internet Settings registry: {e}"))?;
+
+        let one: u32 = 1;
+        key.set_value("ProxyEnable", &one)
+            .map_err(|e| format!("Failed to set ProxyEnable: {e}"))?;
+        key.set_value("ProxyServer", &endpoint)
+            .map_err(|e| format!("Failed to set ProxyServer: {e}"))?;
+        key.set_value("ProxyOverride", &DEFAULT_BYPASS)
+            .map_err(|e| format!("Failed to set ProxyOverride: {e}"))?;
+        let _ = key.delete_value("AutoConfigURL");
+
+        register_run_once_recovery();
+        notify_wininet();
+        Ok(())
+    }
+
+    pub fn disable_and_restore_proxy(backup_path: &Path) -> Result<bool, String> {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key = hkcu
+            .open_subkey_with_flags(INTERNET_SETTINGS_PATH, KEY_WRITE)
+            .map_err(|e| format!("Cannot open Internet Settings registry: {e}"))?;
+
+        let restored = if let Some(backup) = read_json_file::<ProxyBackup>(backup_path) {
+            let orig_enable = if backup.proxy_server.starts_with("127.0.0.1:") {
+                0u32
+            } else {
+                backup.proxy_enable
+            };
+            let _ = key.set_value("ProxyEnable", &orig_enable);
+            if backup.proxy_server.is_empty() || backup.proxy_server.starts_with("127.0.0.1:") {
+                let empty = "";
+                let _ = key.set_value("ProxyServer", &empty);
+            } else {
+                let _ = key.set_value("ProxyServer", &backup.proxy_server);
+            }
+            if !backup.proxy_override.is_empty() {
+                let _ = key.set_value("ProxyOverride", &backup.proxy_override);
+            }
+            if !backup.auto_config_url.is_empty() {
+                let _ = key.set_value("AutoConfigURL", &backup.auto_config_url);
+            }
+            let _ = fs::remove_file(backup_path);
+            true
+        } else {
+            let zero: u32 = 0;
+            let _ = key.set_value("ProxyEnable", &zero);
+            false
+        };
+
+        clear_run_once_recovery();
+        notify_wininet();
+        Ok(restored)
+    }
+
+    pub fn inspect_proxy(backup_path: &Path) -> WindowsProxyInspection {
+        let (enable, server, override_list, auto_url) =
+            read_current_registry().unwrap_or((0, String::new(), String::new(), String::new()));
+        let enabled = enable != 0;
+        let stuck_loopback = enabled
+            && (server.contains("127.0.0.1")
+                || server.contains("localhost")
+                || server.contains("[::1]"));
+        WindowsProxyInspection {
+            enabled,
+            server,
+            override_list,
+            auto_config_url: auto_url,
+            stuck_loopback,
+            stale_backup_present: backup_path.exists(),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod unix_impl {
+    use super::*;
+
+    pub fn enable_system_proxy(backup_path: &Path, endpoint: &str) -> Result<(), String> {
+        let backup = ProxyBackup {
+            active_by_sutemi: true,
+            proxy_enable: 0,
+            proxy_server: endpoint.to_string(),
+            proxy_override: DEFAULT_BYPASS.to_string(),
+            auto_config_url: String::new(),
+            saved_at: Utc::now().timestamp_millis(),
+            pid: std::process::id(),
+        };
+        write_json_atomic(backup_path, &backup)
+    }
+
+    pub fn disable_and_restore_proxy(backup_path: &Path) -> Result<bool, String> {
+        let existed = backup_path.exists();
+        if existed {
+            let _ = fs::remove_file(backup_path);
+        }
+        Ok(existed)
+    }
+
+    pub fn inspect_proxy(backup_path: &Path) -> WindowsProxyInspection {
+        WindowsProxyInspection {
+            enabled: false,
+            server: String::new(),
+            override_list: String::new(),
+            auto_config_url: String::new(),
+            stuck_loopback: false,
+            stale_backup_present: backup_path.exists(),
+        }
+    }
+}
+
+pub fn enable_system_proxy(backup_path: &Path, endpoint: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_impl::enable_system_proxy(backup_path, endpoint)
+    }
+    #[cfg(not(windows))]
+    {
+        unix_impl::enable_system_proxy(backup_path, endpoint)
+    }
+}
+
+pub fn disable_system_proxy(backup_path: &Path) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        win_impl::disable_and_restore_proxy(backup_path)
+    }
+    #[cfg(not(windows))]
+    {
+        unix_impl::disable_and_restore_proxy(backup_path)
+    }
+}
+
+/// Called on startup (and via `--recover-proxy` RunOnce) to heal any proxy left behind by a crash/power-loss.
+pub fn recover_stale_proxy_on_startup(backup_path: &Path) -> bool {
+    if !backup_path.exists() {
+        return false;
+    }
+    disable_system_proxy(backup_path).unwrap_or(false)
+}
+
+/// Panic-safe, signal-safe synchronous Deadman Switch restoration.
+pub fn restore_proxy_emergency_sync() {
+    let path = backup_file_path();
+    if path.exists() {
+        let _ = disable_system_proxy(&path);
+    }
+}
+
+pub fn inspect_windows_proxy_state(backup_path: &Path) -> WindowsProxyInspection {
+    #[cfg(windows)]
+    {
+        win_impl::inspect_proxy(backup_path)
+    }
+    #[cfg(not(windows))]
+    {
+        unix_impl::inspect_proxy(backup_path)
+    }
+}
+
+#[cfg(windows)]
+pub fn install_console_ctrl_handler() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
+        restore_proxy_emergency_sync();
+        0
+    }
+
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handler), 1);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn install_console_ctrl_handler() {}

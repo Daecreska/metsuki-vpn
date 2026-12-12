@@ -125,7 +125,6 @@ body {
 .primary-btn,
 .soft-btn,
 .accent-btn,
-.group-tab,
 .ping-one-btn,
 .profile-select,
 .delete-btn {
@@ -162,8 +161,7 @@ body {
 .icon-btn::before,
 .primary-btn::before,
 .soft-btn::before,
-.accent-btn::before,
-.group-tab::before {
+.accent-btn::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -201,8 +199,7 @@ body {
 .icon-btn::after,
 .primary-btn::after,
 .soft-btn::after,
-.accent-btn::after,
-.group-tab::after {
+.accent-btn::after {
   content: "";
   position: absolute;
   top: -20%;
@@ -229,7 +226,6 @@ body {
 .primary-btn:hover:not(:disabled),
 .soft-btn:hover:not(:disabled),
 .accent-btn:hover:not(:disabled),
-.group-tab:hover:not(:disabled),
 .ping-one-btn:hover:not(:disabled),
 .profile-select:hover:not(:disabled),
 .delete-btn:hover:not(:disabled) {
@@ -254,8 +250,7 @@ body {
 .icon-btn:hover:not(:disabled)::after,
 .primary-btn:hover:not(:disabled)::after,
 .soft-btn:hover:not(:disabled)::after,
-.accent-btn:hover:not(:disabled)::after,
-.group-tab:hover:not(:disabled)::after {
+.accent-btn:hover:not(:disabled)::after {
   transform: translateX(360%) skewX(-22deg);
 }
 
@@ -266,7 +261,6 @@ body {
 .primary-btn:active:not(:disabled),
 .soft-btn:active:not(:disabled),
 .accent-btn:active:not(:disabled),
-.group-tab:active:not(:disabled),
 .ping-one-btn:active:not(:disabled),
 .profile-select:active:not(:disabled),
 .delete-btn:active:not(:disabled) {
@@ -1453,36 +1447,9 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   flex-shrink: 0;
 }
 
-.group-tabs {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  flex: 1;
-  min-width: 0;
-  padding-bottom: 3px;
-}
-
-.group-tab {
-  flex-shrink: 0;
-  padding: 6px 12px;
-  font-size: 10px;
-  white-space: nowrap;
-  color: #cbd3e8;
-}
-
-.group-tab.active {
-  border-color: rgba(255, 255, 255, 0.62);
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.30), rgba(220, 234, 255, 0.16));
-  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.8), 0 0 16px rgba(235, 244, 255, 0.18);
-  color: #ffffff;
-  font-weight: 600;
-}
-
 .search-input {
-  max-width: 210px;
-  min-width: 180px;
-  height: 31px;
-  flex-shrink: 0;
+  width: 100%;
+  height: 33px;
 }
 
 .bulk-bar {
@@ -1538,29 +1505,25 @@ body:has(.modal-backdrop.open) .connect-btn::after {
 }
 
 .server-list::-webkit-scrollbar,
-.logs-box::-webkit-scrollbar,
-.group-tabs::-webkit-scrollbar {
+.logs-box::-webkit-scrollbar {
   width: 7px;
   height: 5px;
 }
 
 .server-list::-webkit-scrollbar-track,
-.logs-box::-webkit-scrollbar-track,
-.group-tabs::-webkit-scrollbar-track {
+.logs-box::-webkit-scrollbar-track {
   background: rgba(255, 255, 255, 0.03);
   border-radius: 99px;
 }
 
 .server-list::-webkit-scrollbar-thumb,
-.logs-box::-webkit-scrollbar-thumb,
-.group-tabs::-webkit-scrollbar-thumb {
+.logs-box::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.18);
   border-radius: 99px;
 }
 
 .server-list::-webkit-scrollbar-thumb:hover,
-.logs-box::-webkit-scrollbar-thumb:hover,
-.group-tabs::-webkit-scrollbar-thumb:hover {
+.logs-box::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.34);
 }
 
@@ -1887,3 +1850,173 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   opacity: 1;
   transform: translate(-50%, 0);
 }
+
+/* =========================================================
+   Sutemi v2: Clean Diagnostics, Leak Guard & Settings
+   ========================================================= */
+.notice-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+  min-height: 20px;
+  flex-wrap: wrap;
+}
+
+.notice-wrap .notice {
+  margin-top: 0;
+}
+
+.inline-retry-btn {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 10px;
+}
+
+.profile-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.node-tag {
+  flex-shrink: 0;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.node-tag.ai-clean {
+  border-color: rgba(94, 230, 181, 0.42);
+  background: rgba(94, 230, 181, 0.12);
+  color: #a8fae0;
+}
+
+.node-tag.ai-blocked {
+  border-color: rgba(255, 140, 158, 0.45);
+  background: rgba(255, 140, 158, 0.12);
+  color: #ffc2cc;
+}
+
+/* Network Doctor Modal */
+.doctor-summary-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.05);
+  margin-bottom: 12px;
+}
+
+.doctor-summary-card strong {
+  display: block;
+  font-size: 13px;
+  margin-top: 3px;
+}
+
+.doctor-summary-card span:last-child {
+  display: block;
+  font-size: 10px;
+  color: #939bb4;
+  margin-top: 3px;
+}
+
+.doctor-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 290px;
+  overflow-y: auto;
+  margin-bottom: 14px;
+}
+
+.doctor-item {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.doctor-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.doctor-item-top strong {
+  font-size: 11px;
+}
+
+.doctor-item-summary {
+  font-size: 10px;
+  color: #d6ddf2;
+  margin-top: 4px;
+}
+
+.doctor-item-detail {
+  font-size: 9px;
+  color: #8f97b0;
+  margin-top: 3px;
+  line-height: 1.4;
+}
+
+.doctor-status {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  text-transform: uppercase;
+}
+
+.doctor-status.ok {
+  background: rgba(94, 230, 181, 0.14);
+  color: #9ef7da;
+  border: 1px solid rgba(94, 230, 181, 0.35);
+}
+
+.doctor-status.warn {
+  background: rgba(240, 202, 117, 0.14);
+  color: #fce2a6;
+  border: 1px solid rgba(240, 202, 117, 0.35);
+}
+
+.doctor-status.bad {
+  background: rgba(255, 140, 158, 0.14);
+  color: #ffc2cc;
+  border: 1px solid rgba(255, 140, 158, 0.35);
+}
+
+.doctor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.core-switch,
+.leak-toggles,
+.logs-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.core-switch .soft-btn.active {
+  border-color: rgba(158, 245, 232, 0.65);
+  background: linear-gradient(155deg, rgba(158, 245, 232, 0.25), rgba(255, 255, 255, 0.14));
+  color: #ffffff;
+}
+
+.builtin-head-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}

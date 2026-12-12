@@ -1,17 +1,10 @@
 (() => {
   const stateListeners = new Set();
   const progressListeners = new Set();
+  const failoverListeners = new Set();
 
-  function emitStateChanged(payload) {
-    for (const cb of stateListeners) {
-      try {
-        cb(payload);
-      } catch (_) {}
-    }
-  }
-
-  function emitLatencyProgress(payload) {
-    for (const cb of progressListeners) {
+  function dispatch(set, payload) {
+    for (const cb of set) {
       try {
         cb(payload);
       } catch (_) {}
@@ -28,15 +21,15 @@
 
   if (tauriCore && tauriEvent) {
     tauriEvent.listen('app:state-changed', event => {
-      if (event && event.payload !== undefined) {
-        emitStateChanged(event.payload);
-      }
+      if (event && event.payload !== undefined) dispatch(stateListeners, event.payload);
     }).catch(() => {});
 
     tauriEvent.listen('app:latency-progress', event => {
-      if (event && event.payload !== undefined) {
-        emitLatencyProgress(event.payload);
-      }
+      if (event && event.payload !== undefined) dispatch(progressListeners, event.payload);
+    }).catch(() => {});
+
+    tauriEvent.listen('app:failover', event => {
+      if (event && event.payload !== undefined) dispatch(failoverListeners, event.payload);
     }).catch(() => {});
 
     async function invokeCmd(cmd, args) {
@@ -51,12 +44,21 @@
     }
 
     window.sutemiUI = {
+      isDesktop: true,
       getState: () => invokeCmd('app_get_state'),
       refreshData: () => invokeCmd('app_refresh'),
       getLiveStats: () => invokeCmd('app_live'),
       connectProfile: (profileId) => invokeCmd('app_connect', { profileId: profileId ?? null }),
+      connectFastest: (groupId = null) => invokeCmd('app_connect_fastest', { groupId: groupId ?? null }),
       disconnect: () => invokeCmd('app_disconnect'),
       setMode: (mode) => invokeCmd('app_set_mode', { mode }),
+      setCore: (core) => invokeCmd('app_set_core', { core }),
+      updateLeakGuard: (opts = {}) =>
+        invokeCmd('app_update_leak_guard', {
+          blockIpv6: opts.blockIpv6 ?? null,
+          blockAds: opts.blockAds ?? null,
+          strictTls: opts.strictTls ?? null,
+        }),
       importText: (text, groupId, smartFilter = true, strictTls = false) =>
         invokeCmd('app_import', { text, groupId: groupId ?? null, smartFilter, strictTls }),
       readClipboard: () => invokeCmd('app_read_clipboard'),
@@ -74,6 +76,12 @@
       deleteGroup: (groupId) => invokeCmd('app_delete_group', { groupId: groupId ?? null }),
       getLogs: () => invokeCmd('app_get_logs'),
       restartEngine: () => invokeCmd('app_restart_engine'),
+      runNetworkDoctor: () => invokeCmd('app_run_network_doctor'),
+      applyDoctorProfile: (strictTls = false, fixProxy = true) =>
+        invokeCmd('app_apply_doctor_profile', {
+          strictTls: Boolean(strictTls),
+          fixProxy: Boolean(fixProxy),
+        }),
       onStateChanged: (callback) => {
         stateListeners.add(callback);
         return () => stateListeners.delete(callback);
@@ -81,7 +89,11 @@
       onLatencyProgress: (callback) => {
         progressListeners.add(callback);
         return () => progressListeners.delete(callback);
-      }
+      },
+      onFailover: (callback) => {
+        failoverListeners.add(callback);
+        return () => failoverListeners.delete(callback);
+      },
     };
     return;
   }
@@ -89,37 +101,62 @@
   const evtSource = new EventSource('/api/events');
   evtSource.addEventListener('state-changed', event => {
     try {
-      const payload = JSON.parse(event.data);
-      emitStateChanged(payload);
+      const parsed = JSON.parse(event.data);
+      if (parsed && typeof parsed === 'object' && parsed.engine && typeof parsed.engine === 'object') {
+        dispatch(stateListeners, parsed);
+      }
     } catch (_) {}
   });
   evtSource.addEventListener('latency-progress', event => {
-    try {
-      const payload = JSON.parse(event.data);
-      emitLatencyProgress(payload);
-    } catch (_) {}
+    try { dispatch(progressListeners, JSON.parse(event.data)); } catch (_) {}
+  });
+  evtSource.addEventListener('failover', event => {
+    try { dispatch(failoverListeners, JSON.parse(event.data)); } catch (_) {}
   });
 
   async function api(url, options = {}) {
     const res = await fetch(url, {
       method: options.method || 'GET',
       headers: options.body ? { 'Content-Type': 'application/json' } : undefined,
-      body: options.body ? JSON.stringify(options.body) : undefined
+      body: options.body ? JSON.stringify(options.body) : undefined,
     });
-    const data = await res.json().catch(() => ({}));
+    const rawText = await res.text();
+    let data = null;
+    if (rawText && rawText.trim().length > 0) {
+      try {
+        data = JSON.parse(rawText);
+      } catch (_) {
+        data = null;
+      }
+    }
     if (!res.ok) {
-      throw new Error((data && data.error) ? data.error : `Request failed (${res.status})`);
+      throw new Error((data && typeof data === 'object' && data.error) ? data.error : `Request failed (${res.status})`);
+    }
+    if (data === null || typeof data !== 'object') {
+      throw new Error('Unexpected response from server (expected JSON)');
     }
     return data;
   }
 
   window.sutemiUI = {
+    isDesktop: false,
     getState: () => api('/api/state'),
     refreshData: () => api('/api/refresh', { method: 'POST' }),
     getLiveStats: () => api('/api/live'),
     connectProfile: (profileId) => api('/api/connect', { method: 'POST', body: { profileId } }),
+    connectFastest: (groupId = null) => api('/api/connect-fastest', { method: 'POST', body: { groupId } }),
     disconnect: () => api('/api/disconnect', { method: 'POST' }),
     setMode: (mode) => api('/api/mode', { method: 'POST', body: { mode } }),
+    setCore: (core) => api('/api/core', { method: 'POST', body: { core } }),
+    updateLeakGuard: (opts = {}) =>
+      api('/api/leak-guard', {
+        method: 'POST',
+        body: {
+          blockIpv6: opts.blockIpv6 ?? null,
+          blockAds: opts.blockAds ?? null,
+          strictTls: opts.strictTls ?? null,
+        },
+      }),
     importText: (text, groupId, smartFilter = true, strictTls = false) =>
       api('/api/import', { method: 'POST', body: { text, groupId, smartFilter, strictTls } }),
     readClipboard: async () => {
@@ -149,6 +186,12 @@
       return data.logs || '';
     },
     restartEngine: () => api('/api/restart-engine', { method: 'POST' }),
+    runNetworkDoctor: () => api('/api/network-doctor', { method: 'POST' }),
+    applyDoctorProfile: (strictTls = false, fixProxy = true) =>
+      api('/api/apply-doctor-profile', {
+        method: 'POST',
+        body: { strictTls: Boolean(strictTls), fixProxy: Boolean(fixProxy) },
+      }),
     onStateChanged: (callback) => {
       stateListeners.add(callback);
       return () => stateListeners.delete(callback);
@@ -156,7 +199,10 @@
     onLatencyProgress: (callback) => {
       progressListeners.add(callback);
       return () => progressListeners.delete(callback);
-    }
+    },
+    onFailover: (callback) => {
+      failoverListeners.add(callback);
+      return () => failoverListeners.delete(callback);
+    },
   };
 })();
-

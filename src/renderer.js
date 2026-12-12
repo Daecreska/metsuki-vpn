@@ -21,45 +21,16 @@ const COUNTRY_RULES = [
   ['ES', /🇪🇸|(?:^|[^A-Za-z])(?:ES|ESP)(?=$|[^A-Za-z])/, /spain|испан|madrid|мадрид|barcelona/i],
   ['IT', /🇮🇹|(?:^|[\[\(【|•·_\-])(?:IT|ITA)(?:[\]\)】|•·_\-\d]|$)/, /italy|итал|milan|милан|rome|рим|turin/i],
   ['PT', /🇵🇹|(?:^|[^A-Za-z])(?:PT|PRT)(?=$|[^A-Za-z])/, /portugal|португал|lisbon|лиссабон/i],
-  ['GR', /🇬🇷|(?:^|[^A-Za-z])(?:GR|GRC)(?=$|[^A-Za-z])/, /greece|грец|athens|афины/i],
-  ['RO', /🇷🇴|(?:^|[^A-Za-z])(?:RO|ROU)(?=$|[^A-Za-z])/, /romania|румын|bucharest|бухарест/i],
-  ['HU', /🇭🇺|(?:^|[^A-Za-z])(?:HU|HUN)(?=$|[^A-Za-z])/, /hungary|венгр|budapest|будапешт/i],
-  ['SK', /🇸🇰|(?:^|[^A-Za-z])(?:SK|SVK)(?=$|[^A-Za-z])/, /slovakia|словак|bratislava|братислав/i],
-  ['BG', /🇧🇬|(?:^|[^A-Za-z])(?:BG|BGR)(?=$|[^A-Za-z])/, /bulgaria|болгар|sofia|софия/i],
-  ['MD', /🇲🇩|(?:^|[^A-Za-z])(?:MD|MDA)(?=$|[^A-Za-z])/, /moldova|молдов|молдав|chisinau|кишин/i],
-  ['LU', /🇱🇺|(?:^|[^A-Za-z])(?:LU|LUX)(?=$|[^A-Za-z])/, /luxembourg|люксембург/i],
-  ['IS', /🇮🇸|(?:^|[\[\(【|•·_\-])(?:IS|ISL)(?:[\]\)】|•·_\-\d]|$)/, /iceland|исланд|reykjavik/i],
-  ['CY', /🇨🇾|(?:^|[^A-Za-z])(?:CY|CYP)(?=$|[^A-Za-z])/, /cyprus|кипр|limassol|nicosia/i],
-  ['RS', /🇷🇸|(?:^|[^A-Za-z])(?:RS|SRB)(?=$|[^A-Za-z])/, /serbia|серб|belgrade|белград/i],
-  ['HR', /🇭🇷|(?:^|[^A-Za-z])(?:HR|HRV)(?=$|[^A-Za-z])/, /croatia|хорват|zagreb/i],
-  ['SI', /🇸🇮|(?:^|[^A-Za-z])(?:SI|SVN)(?=$|[^A-Za-z])/, /slovenia|словен|ljubljana/i],
   ['SG', /🇸🇬|(?:^|[^A-Za-z])(?:SG|SGP)(?=$|[^A-Za-z])/, /singapore|сингапур/i],
   ['JP', /🇯🇵|(?:^|[^A-Za-z])(?:JP|JPN)(?=$|[^A-Za-z])/, /japan|япон|tokyo|токио|osaka/i],
   ['KR', /🇰🇷|(?:^|[^A-Za-z])(?:KR|KOR)(?=$|[^A-Za-z])/, /korea|коре|seoul|сеул/i],
-  ['TW', /🇹🇼|(?:^|[^A-Za-z])(?:TW|TWN)(?=$|[^A-Za-z])/, /taiwan|тайван|taipei|тайбэ/i],
   ['AU', /🇦🇺|(?:^|[^A-Za-z])(?:AU|AUS)(?=$|[^A-Za-z])/, /australia|австрал|sydney|сидней|melbourne/i],
-  ['NZ', /🇳🇿|(?:^|[^A-Za-z])(?:NZ|NZL)(?=$|[^A-Za-z])/, /new.?zealand|зеланд|auckland/i],
-  ['UA', /🇺🇦|(?:^|[^A-Za-z])(?:UA|UKR)(?=$|[^A-Za-z])/, /ukraine|украин|kyiv|kiev|киев|kharkiv|lviv|odessa/i],
-  ['TR', /🇹🇷|(?:^|[^A-Za-z])(?:TR|TUR)(?=$|[^A-Za-z])/, /turkey|turkiye|турц|istanbul|стамбул|ankara|izmir/i],
+  ['UA', /🇺🇦|(?:^|[^A-Za-z])(?:UA|UKR)(?=$|[^A-Za-z])/, /ukraine|украин|kyiv|kiev|киев/i],
+  ['TR', /🇹🇷|(?:^|[^A-Za-z])(?:TR|TUR)(?=$|[^A-Za-z])/, /turkey|turkiye|турц|istanbul|стамбул/i],
   ['AE', /🇦🇪|(?:^|[^A-Za-z])(?:AE|UAE)(?=$|[^A-Za-z])/, /dubai|emirates|дуба|оаэ/i],
-  ['IL', /🇮🇱|(?:^|[^A-Za-z])(?:IL|ISR)(?=$|[^A-Za-z])/, /israel|израил|tel.?aviv/i],
-  ['BR', /🇧🇷|(?:^|[^A-Za-z])(?:BR|BRA)(?=$|[^A-Za-z])/, /brazil|бразил|sao.?paulo/i],
-  ['KZ', /🇰🇿|(?:^|[^A-Za-z])(?:KZ|KAZ)(?=$|[^A-Za-z])/, /kazakh|казахст|almaty|astana|алмат|астан/i],
-  ['AM', /🇦🇲|(?:^|[\[\(【|•·_\-])(?:AM|ARM)(?:[\]\)】|•·_\-\d]|$)/, /armenia|армен|ереван|yerevan/i],
-  ['GE', /🇬🇪|(?:^|[^A-Za-z])(?:GE|GEO)(?=$|[^A-Za-z])/, /georgia|груз|тбилис|tbilisi/i],
-  ['AZ', /🇦🇿|(?:^|[^A-Za-z])(?:AZ|AZE)(?=$|[^A-Za-z])/, /azerbaijan|азербайдж|baku|баку/i],
-  ['UZ', /🇺🇿|(?:^|[^A-Za-z])(?:UZ|UZB)(?=$|[^A-Za-z])/, /uzbek|узбек|tashkent|ташкент/i],
-  ['IN', /🇮🇳|(?:^|[\[\(【|•·_\-])(?:IN|IND)(?:[\]\)】|•·_\-\d]|$)/, /india|инди|mumbai|bangalore|delhi/i],
-  ['RU', /🇷🇺|(?:^|[\[\(【|•·_\-])(?:RU|RUS)(?:[\]\)】|•·_\-\d]|$)/, /russia|росси|moscow|moskva|москв|saint.?petersburg|petersburg|петербург|питер|\bspb\b|novosibirsk|ekaterinburg|yekaterinburg|kazan|samara|vladivostok|krasnodar|sochi|rostov/i],
-  ['BY', /🇧🇾|(?:^|[\[\(【|•·_\-])(?:BY|BLR)(?:[\]\)】|•·_\-\d]|$)/, /belarus|беларус|белорус|minsk|минск|brest|gomel|grodno/i],
-  ['CN', /🇨🇳|(?:^|[^A-Za-z])(?:CN|CHN)(?=$|[^A-Za-z])/, /china|кита|beijing|shanghai|shenzhen|guangzhou|hangzhou|chengdu/i],
-  ['HK', /🇭🇰|(?:^|[^A-Za-z])(?:HK|HKG)(?=$|[^A-Za-z])/, /hong.?kong|hongkong|гонконг/i],
-  ['MO', /🇲🇴|(?:^|[^A-Za-z])(?:MO|MAC)(?=$|[^A-Za-z])/, /macau|macao|макао/i],
-  ['IR', /🇮🇷|(?:^|[^A-Za-z])(?:IR|IRN)(?=$|[^A-Za-z])/, /iran|иран|tehran|isfahan|shiraz/i]
+  ['KZ', /🇰🇿|(?:^|[^A-Za-z])(?:KZ|KAZ)(?=$|[^A-Za-z])/, /kazakh|казахст|almaty|astana/i],
+  ['RU', /🇷🇺|(?:^|[\[\(【|•·_\-])(?:RU|RUS)(?:[\]\)】|•·_\-\d]|$)/, /russia|росси|moscow|moskva|москв|petersburg|петербург/i],
 ];
-
-const RU_AUDIENCE_ONLY_RE = /(?:black[_\-\s]*(?:vless|ss\+?all)[_\-\s]*rus|for[_\-\s]*ru(?:s|ssia)?|bypass[_\-\s]*ru(?:s|ssia)?|ru[_\-\s]*bypass|(?:^|[\[\(\|#_\-\s])rus(?:[\]\)\s_\-\d]|$))/i;
-const RU_PHYSICAL_RE = /🇷🇺|russia|росси|moscow|moskva|москв|saint.?petersburg|petersburg|петербург|питер|\bspb\b|novosibirsk|ekaterinburg|yekaterinburg|kazan|samara|vladivostok|krasnodar|sochi|rostov/i;
 
 const ROW_HEIGHT = 58;
 const BUFFER_ROWS = 8;
@@ -75,7 +46,6 @@ let selectedIds = new Set();
 let lastCheckedId = null;
 let lastActionNotice = '';
 let selectedProfileId = Number(localStorage.getItem('sutemi_selected_id') || 0) || null;
-let selectedGroupId = -1;
 let busy = false;
 let connectingAction = false;
 let toastTimer = null;
@@ -86,6 +56,8 @@ let resizeRaf = 0;
 let lastAiCheckedProfileId = null;
 let aiCheckSeq = 0;
 let checkingAi = false;
+let lastDoctorReport = null;
+let runningDoctor = false;
 
 const scanState = {
   active: false,
@@ -100,7 +72,7 @@ const scanState = {
   activeSet: new Set(),
   completedMap: new Map(),
   justDoneSet: new Set(),
-  orderMap: new Map()
+  orderMap: new Map(),
 };
 
 const virtualState = {
@@ -110,8 +82,40 @@ const virtualState = {
   topSpacer: null,
   rowsContainer: null,
   bottomSpacer: null,
-  scrollRaf: 0
+  scrollRaf: 0,
 };
+
+function clearChildren(node) {
+  if (!node) return;
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function setMetricValue(node, valueText, unitText) {
+  if (!node) return;
+  clearChildren(node);
+  node.appendChild(document.createTextNode(`${valueText} `));
+  const small = document.createElement('small');
+  small.textContent = unitText;
+  node.appendChild(small);
+}
+
+function createRefreshSvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2.1');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const p = document.createElementNS(ns, 'path');
+  p.setAttribute('d', 'M21 12a9 9 0 1 1-3.2-6.9');
+  const poly = document.createElementNS(ns, 'polyline');
+  poly.setAttribute('points', '21 3 21 8 16 8');
+  svg.appendChild(p);
+  svg.appendChild(poly);
+  return svg;
+}
 
 function detectCountry(name, address = '') {
   const raw = String(name || '');
@@ -129,10 +133,8 @@ function detectCountry(name, address = '') {
     if (codeRe.test(cleaned)) return code;
   }
   const host = String(address || '').trim().toLowerCase();
-  const tldMatch = host.match(/\.(de|nl|pl|fi|ee|lv|lt|se|fr|ch|cz|at|no|dk|be|ie|es|it|pt|gr|ro|hu|sk|bg|md|lu|is|cy|rs|hr|si|sg|jp|kr|tw|au|nz|ua|tr|ae|il|br|kz|am|ge|az|uz|in|ru|by|cn|hk|ir)$/);
-  if (tldMatch) return tldMatch[1].toUpperCase();
-  if (RU_PHYSICAL_RE.test(cleaned) && !RU_AUDIENCE_ONLY_RE.test(cleaned)) return 'RU';
-  if (/(?:^|[\[\(【|•·_\-])RU(?:[\]\)】|•·_\-\d]|$)/.test(cleaned) && !RU_AUDIENCE_ONLY_RE.test(cleaned)) return 'RU';
+  const tld = host.match(/\.(de|nl|pl|fi|ee|lv|lt|se|fr|ch|cz|at|no|dk|be|ie|es|it|pt|sg|jp|kr|au|ua|tr|ae|kz|ru)$/);
+  if (tld) return tld[1].toUpperCase();
   return 'WW';
 }
 
@@ -144,14 +146,34 @@ function buildProfileSearchText(p, groupName = '') {
     p.port,
     p.country,
     p._country,
-    p._country === 'WW' ? 'unknown' : '',
     p.ipOut,
-    groupName
+    p.asn,
+    p.aiStatus === 'clean' ? 'ai-clean ai' : '',
+    p.quarantined ? 'ai-blocked quarantined' : '',
+    groupName,
   ]
     .filter(v => v !== null && v !== undefined && v !== '')
     .join(' ')
     .normalize('NFKC')
     .toLowerCase();
+}
+
+function isValidStateSnapshot(snap) {
+  return Boolean(snap && typeof snap === 'object' && snap.engine && typeof snap.engine === 'object');
+}
+
+function applyStateSnapshot(next) {
+  if (!isValidStateSnapshot(next)) {
+    throw new Error('Received incomplete state snapshot from Sutemi core');
+  }
+  appState = next;
+  return appState;
+}
+
+function getSafeEngine() {
+  return (appState && appState.engine && typeof appState.engine === 'object')
+    ? appState.engine
+    : { phase: 'starting', message: '', coreKind: 'sing-box', singboxAvailable: false, xrayAvailable: false };
 }
 
 function rebuildStateIndexes() {
@@ -165,11 +187,6 @@ function rebuildStateIndexes() {
     }
   }
 
-  // Preserve selectedGroupId across refreshes; reset only if the group no longer exists
-  if (selectedGroupId !== -1 && !groupById.has(selectedGroupId)) {
-    selectedGroupId = -1;
-  }
-
   if (!appState || !Array.isArray(appState.profiles)) {
     selectedIds.clear();
     return;
@@ -177,9 +194,8 @@ function rebuildStateIndexes() {
 
   for (const p of appState.profiles) {
     const guessed = detectCountry(p.name, p.address);
-    p._country = p.country || guessed;
+    p._country = (p.country && p.country !== 'WW') ? p.country : guessed;
     p._countryVerified = Boolean(p.countryVerified);
-    p._countryLabel = p._country === 'WW' ? 'Unknown' : p._country;
     const grp = groupById.get(Number(p.groupId));
     p._search = buildProfileSearchText(p, grp ? grp.name : '');
     profileById.set(p.id, p);
@@ -187,9 +203,7 @@ function rebuildStateIndexes() {
   }
 
   for (const id of selectedIds) {
-    if (!profileById.has(id)) {
-      selectedIds.delete(id);
-    }
+    if (!profileById.has(id)) selectedIds.delete(id);
   }
 }
 
@@ -198,38 +212,43 @@ function smartFilterOn() {
   return toggle ? toggle.checked : true;
 }
 
+function strictTlsOn() {
+  const toggle = el('strictTlsToggle');
+  return toggle ? toggle.checked : false;
+}
+
 function showToast(message) {
   const toast = el('toast');
   if (!toast) return;
-  toast.textContent = message;
+  toast.textContent = String(message || '');
   toast.classList.add('show');
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toast.classList.remove('show'), 3200);
+  toastTimer = setTimeout(() => toast.classList.remove('show'), 3600);
 }
 
 function applyCountryBadge(node, code, verified = false) {
+  if (!node) return;
   const safeCode = code || 'WW';
   node.textContent = safeCode;
   node.className = node.classList.contains('small') ? 'country-badge small' : 'country-badge';
-  if (safeCode !== 'WW') {
-    node.classList.add('c-' + safeCode.toLowerCase());
-  }
+  if (safeCode !== 'WW') node.classList.add('c-' + safeCode.toLowerCase());
   if (verified && safeCode !== 'WW') {
     node.classList.add('verified');
     node.title = `Verified exit country: ${safeCode}`;
   } else if (safeCode === 'WW') {
     node.title = 'Country: Unknown (not verified)';
   } else {
-    node.title = `Estimated country: ${safeCode} (unverified)`;
+    node.title = `Estimated country: ${safeCode}`;
   }
 }
 
-function formatRate(bps) {
+function renderRateTo(node, bps) {
   const val = Number(bps) || 0;
   if (val >= 1024 * 1024) {
-    return `${(val / (1024 * 1024)).toFixed(1)} <small>MB/s</small>`;
+    setMetricValue(node, (val / (1024 * 1024)).toFixed(1), 'MB/s');
+  } else {
+    setMetricValue(node, String(Math.round(val / 1024)), 'KB/s');
   }
-  return `${Math.round(val / 1024)} <small>KB/s</small>`;
 }
 
 function formatUpdatedAt(ts) {
@@ -259,9 +278,9 @@ function getActiveProfile() {
     const chosen = profileById.get(selectedProfileId);
     if (chosen) return chosen;
   }
-  if (runId !== null && runId !== undefined) {
-    const running = profileById.get(Number(runId));
-    if (running) return running;
+  if (appState.selectedProfileId) {
+    const persistedSel = profileById.get(Number(appState.selectedProfileId));
+    if (persistedSel) return persistedSel;
   }
   return appState.profiles[0];
 }
@@ -272,9 +291,7 @@ function computeSortRank(p) {
     if (lat <= MAX_PING_MS) return Math.min(lat, 99998);
     return 100000 + Math.min(lat, 99998);
   }
-  if (lat !== null && lat !== undefined && lat < 0) {
-    return 400000;
-  }
+  if (lat !== null && lat !== undefined && lat < 0) return 400000;
   return 300000;
 }
 
@@ -283,11 +300,9 @@ function getFilteredProfiles() {
   const searchInput = el('searchInput');
   const query = (searchInput ? searchInput.value : '').normalize('NFKC').trim().toLowerCase();
   const queryTerms = query ? query.split(/\s+/).filter(Boolean) : [];
-  const filterGroup = selectedGroupId !== -1;
 
   const filtered = [];
   for (const p of appState.profiles) {
-    if (filterGroup && p.groupId !== selectedGroupId) continue;
     if (queryTerms.length > 0) {
       let allMatch = true;
       for (const term of queryTerms) {
@@ -302,7 +317,6 @@ function getFilteredProfiles() {
     filtered.push(p);
   }
 
-  // Freeze visual order during active multi-server scans to prevent jumping rows
   if (scanState.active && !scanState.single && scanState.orderMap.size > 0) {
     filtered.sort((a, b) => {
       const oa = scanState.orderMap.has(a.id) ? scanState.orderMap.get(a.id) : (1000000 + a._sortRank);
@@ -313,17 +327,68 @@ function getFilteredProfiles() {
     filtered.sort((a, b) => (a._sortRank - b._sortRank) || (a.id - b.id));
   }
 
-  for (let i = 0; i < filtered.length; i++) {
-    filtered[i]._filteredIdx = i;
+  return filtered;
+}
+
+function resetAiBar() {
+  const exitEl = el('aiExitBadge');
+  const speedEl = el('aiSpeedBadge');
+  if (exitEl) {
+    exitEl.textContent = 'EXIT: —';
+    exitEl.title = '';
+  }
+  if (speedEl) speedEl.hidden = true;
+
+  for (const id of ['aiChipGemini', 'aiChipStudio', 'aiChipGpt', 'aiChipClaude']) {
+    const chip = el(id);
+    if (!chip) continue;
+    chip.className = 'ai-chip';
+    chip.title = '';
+  }
+}
+
+function renderAiReport(report) {
+  if (!report) return;
+  const exitEl = el('aiExitBadge');
+  const speedEl = el('aiSpeedBadge');
+
+  if (exitEl) {
+    const parts = [];
+    if (report.country && report.country !== 'WW') parts.push(report.country);
+    if (report.asn) parts.push(report.asn);
+    else if (report.exitIp) parts.push(report.exitIp);
+    exitEl.textContent = parts.length ? `EXIT: ${parts.join(' · ')}` : 'EXIT: Unknown';
+    exitEl.title = [report.exitIp, report.countryName, report.asn, report.isp].filter(Boolean).join(' · ');
   }
 
-  return filtered;
+  if (speedEl) {
+    if (report.downloadMbps && report.downloadMbps > 0) {
+      speedEl.hidden = false;
+      speedEl.textContent = `${report.downloadMbps.toFixed(1)} Mbps`;
+    } else {
+      speedEl.hidden = true;
+    }
+  }
+
+  const chipMap = {
+    gemini: el('aiChipGemini'),
+    aistudio: el('aiChipStudio'),
+    chatgpt: el('aiChipGpt'),
+    claude: el('aiChipClaude'),
+  };
+  for (const svc of (report.services || [])) {
+    const chip = chipMap[svc.id];
+    if (!chip) continue;
+    chip.className = 'ai-chip ' + (svc.status || 'unknown');
+    chip.title = `${svc.name}: ${svc.detail || svc.status}`;
+  }
 }
 
 function renderCardPing(profile) {
   const pingEl = el('pingValue');
   const cardBtn = el('cardPingBtn');
   if (!pingEl) return;
+
   const isTestingThis = Boolean(
     profile &&
     scanState.active &&
@@ -334,16 +399,23 @@ function renderCardPing(profile) {
 
   if (cardBtn) {
     cardBtn.classList.toggle('spinning', isTestingThis);
-    cardBtn.disabled = !profile || scanState.active || busy || (appState && appState.engine.phase !== 'ready');
+    const eng = getSafeEngine();
+    cardBtn.disabled = !profile || scanState.active || busy || (Boolean(appState) && eng.phase !== 'ready');
   }
 
   if (!profile) {
-    pingEl.innerHTML = '- <small>ms</small>';
+    setMetricValue(pingEl, '—', 'ms');
     return;
   }
 
   if (isTestingThis) {
-    pingEl.innerHTML = '<span class="mini-spinner"></span> <small>Testing</small>';
+    clearChildren(pingEl);
+    const sp = document.createElement('span');
+    sp.className = 'mini-spinner';
+    const sm = document.createElement('small');
+    sm.textContent = 'Testing';
+    pingEl.appendChild(sp);
+    pingEl.appendChild(sm);
     return;
   }
 
@@ -352,28 +424,30 @@ function renderCardPing(profile) {
     : profile.latency;
 
   if (lat && lat > 0) {
-    pingEl.innerHTML = `${lat} <small>ms</small>`;
-  } else if (lat !== null && lat < 0) {
+    setMetricValue(pingEl, String(lat), 'ms');
+  } else if (lat !== null && lat !== undefined && lat < 0) {
     pingEl.textContent = 'ERR';
   } else {
-    pingEl.innerHTML = '- <small>ms</small>';
+    setMetricValue(pingEl, '—', 'ms');
   }
 }
 
 function renderMain() {
   if (!appState) return;
-  const { engine, status, mode, systemProxyActive, proxyEndpoint } = appState;
+  const { status, mode, systemProxyActive, proxyEndpoint, preferences } = appState;
+  const engine = getSafeEngine();
 
   const pill = el('enginePill');
   pill.className = 'engine-pill';
+  const coreLabel = engine.coreKind || 'sing-box';
   if (engine.phase === 'ready') {
     pill.classList.add('ready');
-    el('engineText').textContent = 'Engine ready';
+    el('engineText').textContent = `${coreLabel} ready`;
   } else if (engine.phase === 'error') {
     pill.classList.add('error');
-    el('engineText').textContent = 'Engine error';
+    el('engineText').textContent = 'Core missing';
   } else {
-    el('engineText').textContent = 'Starting engine...';
+    el('engineText').textContent = 'Starting core...';
   }
 
   const stateStr = String((status && status.state) || 'stopped').toLowerCase();
@@ -389,11 +463,12 @@ function renderMain() {
 
   if (isConnected) {
     el('headline').textContent = 'You are protected';
-    el('subheadline').textContent = 'Traffic is routed through the secure server';
+    const failInfo = status.failoverCount > 0 ? ` · ${status.failoverCount} auto-healed` : '';
+    el('subheadline').textContent = `Encrypted tunnel active · Leak Guard DoH${failInfo}`;
     el('connectCaption').textContent = 'DISCONNECT';
   } else if (isConnecting) {
     el('headline').textContent = 'Connecting...';
-    el('subheadline').textContent = 'Establishing encrypted tunnel';
+    el('subheadline').textContent = 'Starting encrypted tunnel & arming Proxy Guard';
     el('connectCaption').textContent = 'CONNECTING';
   } else {
     el('headline').textContent = 'Not connected';
@@ -407,15 +482,18 @@ function renderMain() {
     localStorage.setItem('sutemi_selected_id', String(profile.id));
     applyCountryBadge(el('serverFlag'), profile._country || detectCountry(profile.name, profile.address), profile._countryVerified);
     el('serverTitle').textContent = profile.name;
-    const addrText = profile.address ? ` | ${profile.address}` : '';
-    const geoHint = profile._country === 'WW' ? ' | Unknown' : '';
-    el('serverMeta').textContent = `${profile.type}${addrText}${geoHint}`;
+    const parts = [profile.type];
+    if (profile.address) parts.push(profile.address);
+    if (profile.asn) parts.push(profile.asn);
+    if (profile.aiStatus === 'clean') parts.push('AI-Clean');
+    else if (profile.quarantined) parts.push('AI-Blocked');
+    el('serverMeta').textContent = parts.join(' · ');
   } else {
     selectedProfileId = null;
     localStorage.removeItem('sutemi_selected_id');
     applyCountryBadge(el('serverFlag'), 'WW');
     el('serverTitle').textContent = 'No servers added';
-    el('serverMeta').textContent = 'Click to paste a link or open «Подключить сервер»';
+    el('serverMeta').textContent = 'Click to add your subscription or URI';
   }
   renderCardPing(profile);
 
@@ -431,8 +509,8 @@ function renderMain() {
   }
 
   if (!isConnected) {
-    el('downValue').innerHTML = formatRate(0);
-    el('upValue').innerHTML = formatRate(0);
+    renderRateTo(el('downValue'), 0);
+    renderRateTo(el('upValue'), 0);
   }
 
   document.querySelectorAll('.mode').forEach(m => {
@@ -440,19 +518,63 @@ function renderMain() {
     m.disabled = busy || scanState.active;
   });
 
+  let noticeText = '';
+  let showQuickFix = false;
   if (engine.phase === 'error') {
-    el('notice').textContent = engine.message || '';
+    noticeText = engine.message || 'Core binary missing';
+    showQuickFix = true;
   } else if (status && status.tunConflict) {
-    el('notice').textContent = status.tunConflict;
+    noticeText = status.tunConflict;
+    showQuickFix = true;
   } else if (status && status.degraded) {
-    el('notice').textContent = `Engine warning: ${status.degraded}`;
-  } else {
-    el('notice').textContent = lastActionNotice;
+    noticeText = `Core warning: ${status.degraded}`;
+    showQuickFix = true;
+  } else if (lastActionNotice) {
+    noticeText = lastActionNotice;
+    showQuickFix = true;
   }
 
-  el('proxyEndpointText').textContent = proxyEndpoint || '127.0.0.1:2080';
-  el('winProxyStateText').textContent = systemProxyActive ? 'ON' : 'OFF';
-  el('engineVersionText').textContent = (status && status.version) ? status.version : 'Sutemi Headless';
+  el('notice').textContent = noticeText;
+  const inlineRestart = el('inlineRestartBtn');
+  const inlineDoctor = el('inlineDoctorBtn');
+  if (inlineRestart) inlineRestart.hidden = !showQuickFix;
+  if (inlineDoctor) inlineDoctor.hidden = !showQuickFix;
+
+  // Settings modal sync
+  el('proxyEndpointText').textContent = systemProxyActive ? proxyEndpoint : `${proxyEndpoint || '127.0.0.1:0'} (idle)`;
+  el('winProxyStateText').textContent = systemProxyActive ? 'ON · GUARDED' : 'OFF · CLEAN';
+  el('engineVersionText').textContent = (engine && engine.coreVersion) || (status && status.version) || coreLabel;
+
+  const sbBtn = el('coreSingboxBtn');
+  const xrBtn = el('coreXrayBtn');
+  if (sbBtn) {
+    sbBtn.classList.toggle('active', coreLabel === 'sing-box');
+    sbBtn.disabled = busy || scanState.active || !(engine && engine.singboxAvailable);
+  }
+  if (xrBtn) {
+    xrBtn.classList.toggle('active', coreLabel === 'xray');
+    xrBtn.disabled = busy || scanState.active || !(engine && engine.xrayAvailable);
+    xrBtn.title = (engine && engine.xrayAvailable)
+      ? 'Switch core to Xray-core'
+      : 'Run setup.ps1 -WithXray to install optional Xray-core';
+  }
+
+  const leak = (preferences && preferences.leakGuard) || {};
+  const ipv6Toggle = el('leakIpv6Toggle');
+  const adsToggle = el('leakAdsToggle');
+  if (ipv6Toggle) ipv6Toggle.checked = Boolean(leak.blockIpv6);
+  if (adsToggle) adsToggle.checked = Boolean(leak.blockAdsTrackers);
+
+  const strictToggle = el('strictTlsToggle');
+  if (strictToggle && preferences && typeof preferences.strictTlsDefault === 'boolean') {
+    strictToggle.checked = preferences.strictTlsDefault;
+  }
+
+  const footerInfo = el('footerInfo');
+  if (footerInfo) {
+    const coreUpper = String(coreLabel).toUpperCase();
+    footerInfo.textContent = `${coreUpper} CORE · PROXY GUARD`;
+  }
 }
 
 function renderBulkBar() {
@@ -498,6 +620,7 @@ function renderScanControls() {
   const pingBtn = el('pingBtn');
   const pingBtnLabel = el('pingBtnLabel');
   const speedTestBtn = el('speedTestBtn');
+  const connectFastestBtn = el('connectFastestBtn');
   const restartEngineBtn = el('restartEngineBtn');
   const importSubmitBtn = el('importSubmitBtn');
   const pasteBtn = el('pasteBtn');
@@ -508,7 +631,7 @@ function renderScanControls() {
   const scanStats = el('scanStats');
   const progressEl = el('scanProgress');
 
-  const engineReady = !appState || appState.engine.phase === 'ready';
+  const engineReady = !appState || getSafeEngine().phase === 'ready';
   const lockMutations = scanState.active || busy || !engineReady;
 
   if (pingBtn && pingBtnLabel) {
@@ -516,19 +639,15 @@ function renderScanControls() {
     pingBtn.disabled = lockMutations;
     pingBtnLabel.textContent = scanState.active ? 'Scanning...' : 'Ping all';
   }
-
   if (speedTestBtn) speedTestBtn.disabled = lockMutations;
-  if (restartEngineBtn) restartEngineBtn.disabled = lockMutations;
-  if (importSubmitBtn) importSubmitBtn.disabled = lockMutations;
-  if (pasteBtn) pasteBtn.disabled = lockMutations;
-  if (refreshBtn) refreshBtn.disabled = scanState.active || busy || !engineReady;
-
-  if (cancelPingBtn && !scanState.active) {
-    cancelPingBtn.disabled = false;
-  }
+  if (connectFastestBtn) connectFastestBtn.disabled = lockMutations || !appState || !(appState.profiles || []).length;
+  if (restartEngineBtn) restartEngineBtn.disabled = scanState.active || busy;
+  if (importSubmitBtn) importSubmitBtn.disabled = scanState.active || busy;
+  if (pasteBtn) pasteBtn.disabled = scanState.active || busy;
+  if (refreshBtn) refreshBtn.disabled = scanState.active || busy;
+  if (cancelPingBtn && !scanState.active) cancelPingBtn.disabled = false;
 
   renderBulkBar();
-
   if (!banner) return;
 
   if (scanState.active) {
@@ -538,23 +657,21 @@ function renderScanControls() {
     const pct = Math.round((done / total) * 100);
 
     if (scanState.kind === 'importing') {
-      scanText.textContent = scanState.label || 'Filtering & verifying fast servers...';
-      scanStats.textContent = total > 0 && done > 0 ? `${done} / ${total}` : 'Filtering...';
-      progressEl.value = Math.max(done > 0 ? pct : 12, 0);
+      scanText.textContent = scanState.label || 'Filtering & verifying servers...';
+      scanStats.textContent = done > 0 ? `${pct}%` : 'Working...';
+      progressEl.value = Math.max(pct, 12);
     } else if (scanState.single && scanState.kind !== 'speed_ip') {
-      scanText.textContent = scanState.targetName
-        ? `Testing latency: ${scanState.targetName}`
-        : 'Testing selected profile...';
-      scanStats.textContent = 'Checking...';
-      progressEl.value = 18;
+      scanText.textContent = scanState.targetName ? `Testing: ${scanState.targetName}` : 'Testing server...';
+      scanStats.textContent = 'Probing...';
+      progressEl.value = 25;
     } else if (scanState.kind === 'speed_ip') {
-      scanText.textContent = `${scanState.label || 'Speed & IP'} (${pct}%)`;
+      scanText.textContent = `${scanState.label || 'Speed & Exit IP'} (${pct}%)`;
       scanStats.textContent = `${done} / ${total}`;
-      progressEl.value = Math.max(done > 0 ? pct : 4, 0);
+      progressEl.value = Math.max(pct, 4);
     } else {
-      scanText.textContent = `Scanning servers (${pct}%)`;
+      scanText.textContent = `Real HTTPS Proxy Probe (${pct}%)`;
       scanStats.textContent = `${done} / ${total} · ${scanState.onlineCount} online`;
-      progressEl.value = Math.max(done > 0 ? pct : 4, 0);
+      progressEl.value = Math.max(pct, 4);
     }
   } else {
     banner.classList.remove('open');
@@ -564,16 +681,17 @@ function renderScanControls() {
 
 function applyPingToElement(pingEl, latencyValue) {
   pingEl.className = 'profile-ping';
+  clearChildren(pingEl);
   if (latencyValue && latencyValue > 0) {
     pingEl.textContent = `${latencyValue} ms`;
     if (latencyValue <= 100) pingEl.classList.add('good');
     else if (latencyValue < 280) pingEl.classList.add('mid');
     else pingEl.classList.add('bad');
-  } else if (latencyValue !== null && latencyValue < 0) {
+  } else if (latencyValue !== null && latencyValue !== undefined && latencyValue < 0) {
     pingEl.textContent = 'Timeout';
     pingEl.classList.add('bad');
   } else {
-    pingEl.textContent = '-';
+    pingEl.textContent = '—';
   }
 }
 
@@ -582,6 +700,7 @@ function applyRowScanVisuals(row, profile) {
   const pingOneBtn = row.querySelector('.ping-one-btn');
   const delBtn = row.querySelector('.delete-btn');
   const checkEl = row.querySelector('.row-check');
+  const selectBtn = row.querySelector('.profile-select');
   const id = profile.id;
   const isChecked = selectedIds.has(id);
 
@@ -595,7 +714,6 @@ function applyRowScanVisuals(row, profile) {
     pingOneBtn.disabled = scanState.active || busy;
   }
   if (delBtn) delBtn.disabled = scanState.active || busy;
-  const selectBtn = row.querySelector('.profile-select');
   if (selectBtn) selectBtn.disabled = scanState.active || busy;
 
   if (scanState.active && scanState.targetSet.has(id)) {
@@ -617,7 +735,13 @@ function applyRowScanVisuals(row, profile) {
     if (scanState.activeSet.has(id)) {
       row.classList.add('scan-active');
       pingEl.className = 'profile-ping testing';
-      pingEl.innerHTML = '<span class="mini-spinner"></span><span>Testing</span>';
+      clearChildren(pingEl);
+      const sp = document.createElement('span');
+      sp.className = 'mini-spinner';
+      const lbl = document.createElement('span');
+      lbl.textContent = 'Testing';
+      pingEl.appendChild(sp);
+      pingEl.appendChild(lbl);
       if (pingOneBtn) pingOneBtn.classList.add('spinning');
       return;
     }
@@ -656,11 +780,31 @@ function toggleRowSelection(p, shouldCheck, useRange) {
 }
 
 function rowSubText(p) {
-  let text = p.address ? `${p.type} | ${p.address}${p.port ? ':' + p.port : ''}` : p.type;
-  if (p.downloadBps > 0) text += ` · ${(p.downloadBps / 1e6).toFixed(1)} Mbps`;
-  if (p.ipOut) text += ` · ${p.ipOut}`;
-  else if (p._country === 'WW') text += ' · Unknown';
-  return text;
+  const parts = [];
+  parts.push(p.address ? `${p.type} · ${p.address}${p.port ? ':' + p.port : ''}` : p.type);
+  if (p.downloadBps > 0) parts.push(`${(p.downloadBps / 1e6).toFixed(1)} Mbps`);
+  if (p.asn) parts.push(p.asn);
+  else if (p.ipOut) parts.push(p.ipOut);
+  return parts.join(' · ');
+}
+
+function populateTitleBadges(titleWrap, p) {
+  clearChildren(titleWrap);
+  const strong = document.createElement('strong');
+  strong.textContent = p.name;
+  titleWrap.appendChild(strong);
+
+  if (p.quarantined || p.aiStatus === 'blocked') {
+    const tag = document.createElement('span');
+    tag.className = 'node-tag ai-blocked';
+    tag.textContent = 'AI-BLOCKED';
+    titleWrap.appendChild(tag);
+  } else if (p.aiStatus === 'clean') {
+    const tag = document.createElement('span');
+    tag.className = 'node-tag ai-clean';
+    tag.textContent = p.aiTrustScore ? `AI ${p.aiTrustScore}/4` : 'AI-CLEAN';
+    titleWrap.appendChild(tag);
+  }
 }
 
 function buildRowElement(p, runId, isConnected) {
@@ -672,9 +816,7 @@ function buildRowElement(p, runId, isConnected) {
   row.addEventListener('click', e => {
     if (e.shiftKey) {
       const current = profileById.get(Number(row.dataset.profileId));
-      if (current) {
-        toggleRowSelection(current, !selectedIds.has(current.id), true);
-      }
+      if (current) toggleRowSelection(current, !selectedIds.has(current.id), true);
       return;
     }
     const currentId = Number(row.dataset.profileId);
@@ -688,13 +830,11 @@ function buildRowElement(p, runId, isConnected) {
   check.type = 'checkbox';
   check.className = 'row-check';
   check.checked = selectedIds.has(p.id);
-  check.title = 'Select server (Shift+Click for range)';
   check.setAttribute('aria-label', `Select ${p.name}`);
   check.addEventListener('click', e => {
     e.stopPropagation();
     const current = profileById.get(Number(row.dataset.profileId));
-    if (!current) return;
-    toggleRowSelection(current, check.checked, e.shiftKey);
+    if (current) toggleRowSelection(current, check.checked, e.shiftKey);
   });
 
   const flag = document.createElement('div');
@@ -703,11 +843,12 @@ function buildRowElement(p, runId, isConnected) {
 
   const main = document.createElement('div');
   main.className = 'profile-main';
-  const strong = document.createElement('strong');
-  strong.textContent = p.name;
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'profile-title-line';
+  populateTitleBadges(titleWrap, p);
   const sub = document.createElement('span');
   sub.textContent = rowSubText(p);
-  main.appendChild(strong);
+  main.appendChild(titleWrap);
   main.appendChild(sub);
 
   const ping = document.createElement('div');
@@ -716,9 +857,9 @@ function buildRowElement(p, runId, isConnected) {
   const pingOneBtn = document.createElement('button');
   pingOneBtn.className = 'ping-one-btn';
   pingOneBtn.type = 'button';
-  pingOneBtn.title = 'Test profile latency (Ctrl+Shift+S)';
+  pingOneBtn.title = 'Test server latency';
   pingOneBtn.setAttribute('aria-label', `Test latency for ${p.name}`);
-  pingOneBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3.2-6.9"/><polyline points="21 3 21 8 16 8"/></svg>';
+  pingOneBtn.appendChild(createRefreshSvg());
   pingOneBtn.addEventListener('click', e => {
     e.stopPropagation();
     const current = profileById.get(Number(row.dataset.profileId));
@@ -743,7 +884,7 @@ function buildRowElement(p, runId, isConnected) {
 
     if (currentlyActive) {
       runAction(async () => {
-        appState = await window.sutemiUI.disconnect();
+        applyStateSnapshot(await window.sutemiUI.disconnect());
       });
       return;
     }
@@ -755,7 +896,7 @@ function buildRowElement(p, runId, isConnected) {
       connectingAction = true;
       renderMain();
       try {
-        appState = await window.sutemiUI.connectProfile(current.id);
+        applyStateSnapshot(await window.sutemiUI.connectProfile(current.id));
       } finally {
         connectingAction = false;
       }
@@ -765,13 +906,13 @@ function buildRowElement(p, runId, isConnected) {
   const delBtn = document.createElement('button');
   delBtn.className = 'delete-btn';
   delBtn.type = 'button';
-  delBtn.textContent = 'x';
+  delBtn.textContent = '×';
   delBtn.addEventListener('click', e => {
     e.stopPropagation();
     const currentId = Number(row.dataset.profileId);
     runAction(async () => {
       selectedIds.delete(currentId);
-      appState = await window.sutemiUI.deleteProfiles([currentId]);
+      applyStateSnapshot(await window.sutemiUI.deleteProfiles([currentId]));
     });
   });
 
@@ -795,7 +936,7 @@ function ensureVirtualContainers(listEl) {
   ) {
     return;
   }
-  listEl.innerHTML = '';
+  clearChildren(listEl);
   const top = document.createElement('div');
   top.className = 'virtual-spacer';
   const rows = document.createElement('div');
@@ -817,9 +958,9 @@ function updateRowContents(row, p, runId, isConnected) {
   row.classList.toggle('active-row', isActive);
   const flagEl = row.querySelector('.country-badge');
   if (flagEl) applyCountryBadge(flagEl, p._country || detectCountry(p.name, p.address), p._countryVerified);
-  const titleEl = row.querySelector('.profile-main strong');
-  if (titleEl) titleEl.textContent = p.name;
-  const subEl = row.querySelector('.profile-main span');
+  const titleWrap = row.querySelector('.profile-title-line');
+  if (titleWrap) populateTitleBadges(titleWrap, p);
+  const subEl = row.querySelector('.profile-main > span');
   if (subEl) subEl.textContent = rowSubText(p);
   const selBtn = row.querySelector('.profile-select');
   if (selBtn) selBtn.textContent = isActive ? 'Disconnect' : 'Connect';
@@ -847,13 +988,17 @@ function renderVirtualWindow(forceRebuild = false) {
     virtualState.bottomSpacer = null;
     virtualState.startIdx = -1;
     virtualState.endIdx = -1;
-    listEl.innerHTML = '<div class="empty">No servers match your filter. Click "Paste from clipboard" or "«Подключить сервер»" above.</div>';
+    clearChildren(listEl);
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'No servers match your filter. Paste a subscription URL / URI above or open Server Pools.';
+    listEl.appendChild(empty);
     return;
   }
 
   ensureVirtualContainers(listEl);
 
-  const viewHeight = listEl.clientHeight || 400;
+  const viewHeight = listEl.clientHeight || 360;
   const maxScrollTop = Math.max(0, items.length * ROW_HEIGHT - viewHeight);
   let scrollTop = listEl.scrollTop;
   if (scrollTop > maxScrollTop) {
@@ -920,7 +1065,7 @@ function renderVirtualWindow(forceRebuild = false) {
     }
   }
 
-  container.innerHTML = '';
+  clearChildren(container);
   container.appendChild(frag);
   virtualState.startIdx = start;
   virtualState.endIdx = end;
@@ -930,18 +1075,17 @@ function renderBuiltinPanel() {
   if (!appState || !Array.isArray(appState.builtinSources)) return;
   const grid = el('builtinGrid');
   if (!grid) return;
-  grid.innerHTML = '';
+  clearChildren(grid);
 
   const groups = appState.groups || [];
   const smartSubs = appState.smartSubs || {};
-  const engineReady = appState.engine && appState.engine.phase === 'ready';
-  const lockMutations = scanState.active || busy || !engineReady;
+  const lockMutations = scanState.active || busy;
 
   for (const src of appState.builtinSources) {
     const matchedGroup = groups.find(g =>
+      g.sourceId === src.id ||
       g.url === src.url ||
-      g.name === src.name ||
-      (smartSubs[String(g.id)] && smartSubs[String(g.id)].url === src.url)
+      g.name === src.name
     );
     const count = matchedGroup ? (groupCounts.get(matchedGroup.id) || 0) : 0;
     const meta = matchedGroup ? smartSubs[String(matchedGroup.id)] : null;
@@ -959,7 +1103,7 @@ function renderBuiltinPanel() {
       const updatedLabel = meta && meta.updatedAt ? formatUpdatedAt(meta.updatedAt) : 'loaded';
       desc.textContent = `${count} servers${updatedLabel ? ' · ' + updatedLabel : ''}`;
     } else if (matchedGroup) {
-      desc.textContent = '0 servers (empty · click Update or Remove)';
+      desc.textContent = '0 servers (click Update or Remove)';
     } else {
       desc.textContent = src.desc;
     }
@@ -976,10 +1120,10 @@ function renderBuiltinPanel() {
     btn.disabled = lockMutations;
     btn.addEventListener('click', () => runAction(async () => {
       showToast(matchedGroup ? `Updating ${src.name}...` : `Loading ${src.name}...`);
-      appState = await window.sutemiUI.addBuiltinSource(src.id, smartFilterOn());
+      const next = applyStateSnapshot(await window.sutemiUI.addBuiltinSource(src.id, smartFilterOn(), strictTlsOn()));
       el('builtinPanel').classList.remove('open');
       el('toggleBuiltinBtn').classList.remove('active');
-      showToast(appState.importSummary || `${src.name} updated`);
+      showToast(next.importSummary || `${src.name} updated`);
     }));
     actions.appendChild(btn);
 
@@ -991,8 +1135,7 @@ function renderBuiltinPanel() {
       rmBtn.disabled = lockMutations;
       rmBtn.addEventListener('click', () => runAction(async () => {
         showToast(`Removing ${src.name}...`);
-        appState = await window.sutemiUI.deleteGroup(matchedGroup.id);
-        if (selectedGroupId === matchedGroup.id) selectedGroupId = -1;
+        applyStateSnapshot(await window.sutemiUI.deleteGroup(matchedGroup.id));
         showToast(`Removed ${src.name}`);
       }));
       actions.appendChild(rmBtn);
@@ -1007,12 +1150,68 @@ function renderBuiltinPanel() {
 function renderServerList(resetScroll = false) {
   if (!appState) return;
   const listEl = el('serverList');
-  if (resetScroll) listEl.scrollTop = 0;
+  if (resetScroll && listEl) listEl.scrollTop = 0;
 
   virtualState.items = getFilteredProfiles();
   el('profileCount').textContent = `${virtualState.items.length} servers`;
   renderBulkBar();
   renderVirtualWindow(true);
+}
+
+function renderDoctorReport(report) {
+  lastDoctorReport = report;
+  const fpEl = el('doctorFingerprintText');
+  const recSub = el('doctorRecSub');
+  const badge = el('doctorOverallBadge');
+  const list = el('doctorChecksList');
+  const applyBtn = el('applyDoctorBtn');
+
+  if (!report) return;
+  if (fpEl) fpEl.textContent = report.ispFingerprint || 'Diagnostics completed';
+  if (recSub) {
+    recSub.textContent = (report.recommendedActions && report.recommendedActions.length)
+      ? report.recommendedActions.join(' • ')
+      : 'Recommended settings ready';
+  }
+  if (badge) {
+    badge.textContent = String(report.overall || 'OK').toUpperCase();
+  }
+  if (applyBtn) {
+    applyBtn.disabled = false;
+    applyBtn.textContent = 'Apply recommended fixes';
+  }
+
+  if (!list) return;
+  clearChildren(list);
+  const frag = document.createDocumentFragment();
+  for (const item of (report.checks || [])) {
+    const card = document.createElement('div');
+    card.className = 'doctor-item';
+
+    const top = document.createElement('div');
+    top.className = 'doctor-item-top';
+    const title = document.createElement('strong');
+    title.textContent = item.title;
+    const status = document.createElement('span');
+    status.className = 'doctor-status ' + (item.status || 'ok');
+    status.textContent = item.status || 'ok';
+    top.appendChild(title);
+    top.appendChild(status);
+
+    const sum = document.createElement('div');
+    sum.className = 'doctor-item-summary';
+    sum.textContent = item.summary;
+
+    const det = document.createElement('div');
+    det.className = 'doctor-item-detail';
+    det.textContent = item.detail;
+
+    card.appendChild(top);
+    card.appendChild(sum);
+    card.appendChild(det);
+    frag.appendChild(card);
+  }
+  list.appendChild(frag);
 }
 
 function renderAll() {
@@ -1047,8 +1246,8 @@ async function runAction(fn) {
 }
 
 async function startLatencyScan(profileIds, singleName = '') {
-  if (!appState || appState.engine.phase !== 'ready') {
-    showToast('Engine is not ready yet');
+  if (!appState || getSafeEngine().phase !== 'ready') {
+    showToast('Core is not ready yet');
     return;
   }
   if (scanState.active || busy) return;
@@ -1071,7 +1270,7 @@ async function startLatencyScan(profileIds, singleName = '') {
   scanState.onlineCount = 0;
   scanState.targetName = singleName;
   scanState.targetSet = new Set(ids);
-  scanState.activeSet = new Set(ids.slice(0, Math.min(6, ids.length)));
+  scanState.activeSet = new Set(ids.slice(0, Math.min(8, ids.length)));
   scanState.completedMap = new Map();
   scanState.justDoneSet = new Set();
   scanState.kind = 'latency';
@@ -1087,14 +1286,10 @@ async function startLatencyScan(profileIds, singleName = '') {
   renderVirtualWindow(true);
 
   try {
-    const nextState = await window.sutemiUI.testLatency(
-      (!scanState.single && selectedGroupId >= 0 && !el('searchInput').value.trim()) ? selectedGroupId : null,
-      ids
-    );
-    if (nextState) appState = nextState;
+    const nextState = await window.sutemiUI.testLatency(null, ids);
+    if (isValidStateSnapshot(nextState)) appState = nextState;
   } catch (err) {
-    const msg = (err && err.message) ? err.message : String(err);
-    showToast(msg);
+    showToast((err && err.message) ? err.message : String(err));
   } finally {
     scanState.active = false;
     scanState.activeSet.clear();
@@ -1102,6 +1297,81 @@ async function startLatencyScan(profileIds, singleName = '') {
     renderAll();
   }
 }
+
+function handleSpeedProgress(progress) {
+  scanState.kind = 'speed_ip';
+  scanState.active = Boolean(progress.scanning);
+  scanState.single = false;
+  scanState.total = Number(progress.total || scanState.total || 0);
+  scanState.done = Number(progress.done || 0);
+  scanState.onlineCount = Number(progress.onlineCount || 0);
+  scanState.label = progress.label || 'Speed & Exit IP';
+  scanState.activeSet = new Set((progress.activeIds || []).map(Number));
+  if (Array.isArray(progress.targetIds)) {
+    scanState.targetSet = new Set(progress.targetIds.map(Number));
+  }
+
+  renderMain();
+  renderScanControls();
+  if (progress.scanning) {
+    updateVisibleScanRows();
+  } else {
+    scanState.kind = 'latency';
+    scanState.targetSet.clear();
+    scanState.activeSet.clear();
+    showToast(progress.cancelled ? 'Speed & IP scan stopped' : 'Speed & Exit IP scan complete');
+    renderVirtualWindow(true);
+  }
+}
+
+async function openAndRunDoctor() {
+  el('doctorModal').classList.add('open');
+  if (runningDoctor) return;
+  runningDoctor = true;
+  const fpEl = el('doctorFingerprintText');
+  const badge = el('doctorOverallBadge');
+  const rerunBtn = el('rerunDoctorBtn');
+  const applyBtn = el('applyDoctorBtn');
+  if (fpEl) fpEl.textContent = 'Probing DNS, UDP/QUIC, TLS 1.3 SNI DPI & Windows Proxy...';
+  if (badge) badge.textContent = 'RUNNING';
+  if (rerunBtn) rerunBtn.disabled = true;
+  if (applyBtn) applyBtn.disabled = true;
+  try {
+    const report = await window.sutemiUI.runNetworkDoctor();
+    renderDoctorReport(report);
+  } catch (err) {
+    if (fpEl) fpEl.textContent = (err && err.message) ? err.message : 'Network Doctor failed';
+    if (badge) badge.textContent = 'ERR';
+  } finally {
+    runningDoctor = false;
+    if (rerunBtn) rerunBtn.disabled = false;
+  }
+}
+
+async function refreshLogs() {
+  try {
+    const text = await window.sutemiUI.getLogs();
+    const box = el('logsBox');
+    if (box) {
+      box.textContent = text && text.trim() ? text : 'No logs yet';
+      box.scrollTop = box.scrollHeight;
+    }
+  } catch (_) {}
+}
+
+// =====================================================================
+// Event Subscriptions from Rust Backend / Preview Server
+// =====================================================================
+window.sutemiUI.onStateChanged(next => {
+  if (!isValidStateSnapshot(next)) return;
+  appState = next;
+  renderAll();
+});
+
+window.sutemiUI.onFailover(evt => {
+  if (!evt) return;
+  showToast(`Auto-recovered (${evt.switchMs} ms): switched to ${evt.toName}`);
+});
 
 window.sutemiUI.onLatencyProgress(progress => {
   if (!progress) return;
@@ -1123,7 +1393,6 @@ window.sutemiUI.onLatencyProgress(progress => {
   }
 
   scanState.justDoneSet.clear();
-
   const delta = progress.deltaCompleted || progress.completed;
   if (delta && typeof delta === 'object') {
     for (const [rawId, val] of Object.entries(delta)) {
@@ -1140,9 +1409,7 @@ window.sutemiUI.onLatencyProgress(progress => {
   scanState.single = Boolean(progress.single);
   scanState.total = Number(progress.total || scanState.total || 0);
   scanState.done = Number(progress.done ?? scanState.completedMap.size);
-  if (typeof progress.onlineCount === 'number') {
-    scanState.onlineCount = progress.onlineCount;
-  }
+  if (typeof progress.onlineCount === 'number') scanState.onlineCount = progress.onlineCount;
   scanState.activeSet = new Set((progress.activeIds || []).map(Number));
   if (Array.isArray(progress.targetIds)) {
     scanState.targetSet = new Set(progress.targetIds.map(Number));
@@ -1164,8 +1431,7 @@ window.sutemiUI.onLatencyProgress(progress => {
     } else if (scanState.single) {
       const onlyId = Array.from(scanState.targetSet)[0];
       const lat = scanState.completedMap.get(onlyId);
-      if (lat && lat > 0) showToast(`Latency: ${lat} ms`);
-      else showToast('Latency test: Timeout');
+      showToast(lat && lat > 0 ? `Latency: ${lat} ms` : 'Latency test: Timeout');
     } else {
       showToast(`Scan complete: ${scanState.onlineCount} / ${scanState.total} online`);
     }
@@ -1180,77 +1446,67 @@ window.sutemiUI.onLatencyProgress(progress => {
   }
 });
 
-el('serverList').addEventListener('scroll', () => {
-  if (virtualState.scrollRaf) return;
-  virtualState.scrollRaf = requestAnimationFrame(() => {
-    virtualState.scrollRaf = 0;
-    renderVirtualWindow(false);
-  });
-});
-
-window.addEventListener('resize', () => {
-  if (!el('serverModal').classList.contains('open')) return;
-  if (resizeRaf) return;
-  resizeRaf = requestAnimationFrame(() => {
-    resizeRaf = 0;
-    renderVirtualWindow(false);
-  });
-});
-
-el('connectBtn').addEventListener('click', () => runAction(async () => {
-  const stateStr = String((appState && appState.status && appState.status.state) || '').toLowerCase();
-  const isConnected = ['running', 'connected', 'started'].includes(stateStr);
+// =====================================================================
+// UI Listeners
+// =====================================================================
+el('connectBtn').addEventListener('click', () => {
+  if (!appState) return;
+  const st = String((appState.status && appState.status.state) || '').toLowerCase();
+  const isConnected = ['running', 'connected', 'started'].includes(st);
   if (isConnected) {
-    appState = await window.sutemiUI.disconnect();
+    runAction(async () => {
+      applyStateSnapshot(await window.sutemiUI.disconnect());
+    });
     return;
   }
+
   const profile = getActiveProfile();
   if (!profile) {
-    showToast('Add a server first');
     el('serverModal').classList.add('open');
+    showToast('Add a server subscription or URI first');
     return;
   }
-  connectingAction = true;
-  renderMain();
-  try {
-    appState = await window.sutemiUI.connectProfile(profile.id);
-  } finally {
-    connectingAction = false;
+
+  runAction(async () => {
+    connectingAction = true;
+    renderMain();
+    try {
+      applyStateSnapshot(await window.sutemiUI.connectProfile(profile.id));
+    } finally {
+      connectingAction = false;
+    }
+  });
+});
+
+document.querySelectorAll('.mode').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const targetMode = btn.dataset.mode;
+    if (appState && appState.mode === targetMode) return;
+    runAction(async () => {
+      applyStateSnapshot(await window.sutemiUI.setMode(targetMode));
+      showToast(targetMode === 'tun' ? 'Switched to TUN Mode (entire PC)' : 'Switched to System Proxy mode');
+    });
+  });
+});
+
+el('openServers').addEventListener('click', e => {
+  if (e.target.closest('#cardPingBtn')) return;
+  el('serverModal').classList.add('open');
+  renderServerList(false);
+});
+
+el('openServers').addEventListener('keydown', e => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    el('serverModal').classList.add('open');
+    renderServerList(false);
   }
-}));
+});
 
 el('cardPingBtn').addEventListener('click', e => {
   e.stopPropagation();
   const profile = getActiveProfile();
-  if (!profile) {
-    showToast('Add a server first');
-    return;
-  }
-  startLatencyScan([profile.id], profile.name);
-});
-
-document.querySelectorAll('.mode').forEach(btn => {
-  btn.addEventListener('click', () => runAction(async () => {
-    appState = await window.sutemiUI.setMode(btn.dataset.mode);
-  }));
-});
-
-function openServersModal() {
-  el('serverModal').classList.add('open');
-  renderBuiltinPanel();
-  renderServerList(false);
-  renderScanControls();
-}
-
-el('openServers').addEventListener('click', e => {
-  if (e.target && e.target.closest('#cardPingBtn')) return;
-  openServersModal();
-});
-el('openServers').addEventListener('keydown', e => {
-  if (e.key === 'Enter' || e.key === ' ') {
-    e.preventDefault();
-    openServersModal();
-  }
+  if (profile) startLatencyScan([profile.id], profile.name);
 });
 
 el('closeServersBtn').addEventListener('click', () => el('serverModal').classList.remove('open'));
@@ -1258,13 +1514,153 @@ el('serverModal').addEventListener('click', e => {
   if (e.target === el('serverModal')) el('serverModal').classList.remove('open');
 });
 
-el('importSubmitBtn').addEventListener('click', () => runAction(async () => {
-  const txt = el('importInput').value.trim();
-  if (!txt) return;
-  appState = await window.sutemiUI.importText(txt, selectedGroupId >= 0 ? selectedGroupId : null, smartFilterOn());
-  el('importInput').value = '';
-  showToast(appState.importSummary || 'Servers imported');
-}));
+el('openDoctorBtn').addEventListener('click', () => {
+  el('settingsModal').classList.remove('open');
+  openAndRunDoctor();
+});
+el('inlineDoctorBtn').addEventListener('click', () => openAndRunDoctor());
+el('closeDoctorBtn').addEventListener('click', () => el('doctorModal').classList.remove('open'));
+el('doctorModal').addEventListener('click', e => {
+  if (e.target === el('doctorModal')) el('doctorModal').classList.remove('open');
+});
+el('rerunDoctorBtn').addEventListener('click', () => openAndRunDoctor());
+el('applyDoctorBtn').addEventListener('click', () => {
+  if (!lastDoctorReport) return;
+  runAction(async () => {
+    applyStateSnapshot(await window.sutemiUI.applyDoctorProfile(
+      Boolean(lastDoctorReport.recommendedStrictTls),
+      Boolean(lastDoctorReport.stuckProxyDetected)
+    ));
+    el('doctorModal').classList.remove('open');
+    showToast('Recommended network fixes applied');
+  });
+});
+
+el('openSettingsBtn').addEventListener('click', () => {
+  el('settingsModal').classList.add('open');
+  refreshLogs();
+});
+el('closeSettingsBtn').addEventListener('click', () => el('settingsModal').classList.remove('open'));
+el('settingsModal').addEventListener('click', e => {
+  if (e.target === el('settingsModal')) el('settingsModal').classList.remove('open');
+});
+el('refreshLogsBtn').addEventListener('click', () => refreshLogs());
+
+el('coreSingboxBtn').addEventListener('click', () => {
+  runAction(async () => {
+    applyStateSnapshot(await window.sutemiUI.setCore('sing-box'));
+    showToast('Active core switched to sing-box');
+  });
+});
+el('coreXrayBtn').addEventListener('click', () => {
+  runAction(async () => {
+    applyStateSnapshot(await window.sutemiUI.setCore('xray'));
+    showToast('Active core switched to xray-core');
+  });
+});
+
+el('leakIpv6Toggle').addEventListener('change', e => {
+  runAction(async () => {
+    applyStateSnapshot(await window.sutemiUI.updateLeakGuard({ blockIpv6: Boolean(e.target.checked) }));
+    showToast(e.target.checked ? 'Leak Guard: IPv6 blocking enabled' : 'IPv6 blocking disabled');
+  });
+});
+
+el('leakAdsToggle').addEventListener('change', e => {
+  runAction(async () => {
+    applyStateSnapshot(await window.sutemiUI.updateLeakGuard({ blockAds: Boolean(e.target.checked) }));
+    showToast(e.target.checked ? 'Leak Guard: DNS Ad & Tracker blocking enabled' : 'DNS Ad blocking disabled');
+  });
+});
+
+el('restartEngineBtn').addEventListener('click', () => {
+  runAction(async () => {
+    applyStateSnapshot(await window.sutemiUI.restartEngine());
+    await refreshLogs();
+    showToast('Sutemi core restarted');
+  });
+});
+
+el('inlineRestartBtn').addEventListener('click', () => {
+  runAction(async () => {
+    applyStateSnapshot(await window.sutemiUI.restartEngine());
+    showToast('Sutemi core restarted');
+  });
+});
+
+el('checkAiBtn').addEventListener('click', async () => {
+  if (checkingAi || busy || scanState.active) return;
+  checkingAi = true;
+  const seq = ++aiCheckSeq;
+  const btn = el('checkAiBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Checking...';
+  }
+  try {
+    const report = await window.sutemiUI.checkAiAccess(true);
+    if (seq === aiCheckSeq) {
+      const targetId = report.testedProfileId || (appState && appState.status && appState.status.runningId) || null;
+      lastAiCheckedProfileId = targetId;
+
+      // Immediately update active profile country badge (#serverFlag) & verified metadata
+      if (targetId && appState && Array.isArray(appState.profiles)) {
+        const target = appState.profiles.find(p => Number(p.id) === Number(targetId));
+        if (target) {
+          if (report.country && report.country !== 'WW') {
+            target.country = report.country;
+            target.countryVerified = true;
+          }
+          if (report.exitIp) target.ipOut = report.exitIp;
+          if (report.asn) target.asn = report.asn;
+          if (report.aiStatus) target.aiStatus = report.aiStatus;
+          if (typeof report.trustScore === 'number') target.aiTrustScore = report.trustScore;
+          if (typeof report.quarantined === 'boolean') target.quarantined = report.quarantined;
+          if (report.downloadMbps && report.downloadMbps > 0) {
+            target.downloadBps = Math.round(report.downloadMbps * 1e6);
+          }
+          rebuildStateIndexes();
+        }
+      }
+
+      renderAiReport(report);
+      renderMain();
+      renderServerList(false);
+
+      if (report.quarantined) {
+        showToast(`AI access limited on this exit (${report.trustScore}/${report.maxScore})`);
+      } else {
+        const ccLabel = report.country && report.country !== 'WW' ? `${report.country} · ` : '';
+        showToast(`${ccLabel}AI ${report.trustScore}/${report.maxScore}${report.downloadMbps ? ` · ${report.downloadMbps.toFixed(1)} Mbps` : ''}`);
+      }
+    }
+  } catch (err) {
+    showToast((err && err.message) ? err.message : String(err));
+  } finally {
+    checkingAi = false;
+    if (btn) btn.textContent = 'Check AI & Speed';
+    renderMain();
+  }
+});
+
+el('importSubmitBtn').addEventListener('click', () => {
+  const input = el('importInput');
+  const val = input ? input.value.trim() : '';
+  if (!val) {
+    showToast('Paste a server link or subscription URL');
+    return;
+  }
+  runAction(async () => {
+    const next = applyStateSnapshot(await window.sutemiUI.importText(
+      val,
+      null,
+      smartFilterOn(),
+      strictTlsOn()
+    ));
+    if (input) input.value = '';
+    showToast(next.importSummary || 'Servers imported');
+  });
+});
 
 el('importInput').addEventListener('keydown', e => {
   if (e.key === 'Enter') {
@@ -1273,312 +1669,83 @@ el('importInput').addEventListener('keydown', e => {
   }
 });
 
-el('pasteBtn').addEventListener('click', () => runAction(async () => {
-  const txt = (await window.sutemiUI.readClipboard() || '').trim();
-  if (!txt) {
-    showToast('Clipboard is empty');
-    return;
+el('pasteBtn').addEventListener('click', async () => {
+  try {
+    const clip = await window.sutemiUI.readClipboard();
+    if (!clip || !clip.trim()) {
+      showToast('Clipboard is empty');
+      return;
+    }
+    el('importInput').value = clip.trim();
+    el('importSubmitBtn').click();
+  } catch (err) {
+    showToast((err && err.message) ? err.message : String(err));
   }
-  el('importInput').value = txt;
-  appState = await window.sutemiUI.importText(txt, selectedGroupId >= 0 ? selectedGroupId : null, smartFilterOn());
-  el('importInput').value = '';
-  showToast(appState.importSummary || 'Servers imported');
-}));
+});
 
 el('toggleBuiltinBtn').addEventListener('click', () => {
-  if (!appState) {
-    showToast('Engine is still starting, please wait 1-2 seconds...');
-    return;
-  }
-  renderBuiltinPanel();
-  const isOpen = el('builtinPanel').classList.toggle('open');
-  el('toggleBuiltinBtn').classList.toggle('active', isOpen);
+  const panel = el('builtinPanel');
+  const btn = el('toggleBuiltinBtn');
+  const open = panel.classList.toggle('open');
+  btn.classList.toggle('active', open);
+});
+
+el('connectFastestBtn').addEventListener('click', () => {
+  runAction(async () => {
+    showToast('Testing top servers in parallel...');
+    connectingAction = true;
+    el('serverModal').classList.remove('open');
+    renderMain();
+    try {
+      applyStateSnapshot(await window.sutemiUI.connectFastest(null));
+      rebuildStateIndexes();
+      const active = getActiveProfile();
+      showToast(active ? `Connected fastest: ${active.name} (${active.latency || '—'} ms)` : 'Connected to fastest server');
+    } finally {
+      connectingAction = false;
+    }
+  });
 });
 
 el('pingBtn').addEventListener('click', () => {
-  const items = getFilteredProfiles();
-  if (items.length > 500) {
-    showToast(`Scanning ${items.length} servers (press Stop anytime)...`);
-  }
-  startLatencyScan(items.map(p => p.id));
+  const ids = selectedIds.size > 0
+    ? Array.from(selectedIds)
+    : virtualState.items.map(p => p.id);
+  startLatencyScan(ids);
 });
 
-el('cancelPingBtn').addEventListener('click', async () => {
-  el('cancelPingBtn').disabled = true;
-  el('scanText').textContent = 'Stopping scan...';
-  await window.sutemiUI.cancelLatency().catch(() => {});
-});
-
-const AI_CHIP_LABELS = {
-  aiChipGemini: 'Gemini',
-  aiChipStudio: 'AI Studio',
-  aiChipGpt: 'ChatGPT',
-  aiChipClaude: 'Claude'
-};
-
-function setAiChipContent(chip, label, metaText) {
-  chip.textContent = '';
-  chip.appendChild(document.createElement('i'));
-  chip.appendChild(document.createTextNode(label));
-  if (metaText) {
-    const small = document.createElement('small');
-    small.textContent = metaText;
-    chip.appendChild(small);
-  }
-}
-
-function resetAiBar() {
-  lastAiCheckedProfileId = null;
-  el('aiExitBadge').textContent = 'EXIT: —';
-  el('aiSpeedBadge').hidden = true;
-  for (const [id, label] of Object.entries(AI_CHIP_LABELS)) {
-    const chip = el(id);
-    chip.className = 'ai-chip';
-    chip.removeAttribute('title');
-    setAiChipContent(chip, label, '');
-  }
-}
-
-function formatChipMeta(svc) {
-  if (!svc) return 'unknown';
-  if (svc.status === 'ok') {
-    return typeof svc.ms === 'number' && svc.ms > 0 ? `${svc.ms}ms` : 'ok';
-  }
-  if (svc.status === 'warn') {
-    if (svc.reason === 'authentication_required' || svc.reason === 'api_auth_required_web_failed') return 'auth';
-    if (svc.reason === 'network_reachable_unverified') return 'unverified';
-    if (svc.reason === 'challenge_or_rate_limit') return 'challenge';
-    return 'check';
-  }
-  if (svc.status === 'bad') {
-    if (svc.reason === 'region_blocked' || svc.reason === 'available_regions_redirect' || svc.reason === 'available_regions_page') {
-      return 'blocked';
-    }
-    if (svc.reason === 'timeout') return 'timeout';
-    return 'offline';
-  }
-  return 'unknown';
-}
-
-function buildAiToastSummary(res) {
-  if (!res) return 'AI check failed';
-  if (!res.networkReachable) return 'AI check: no response through VPN tunnel';
-  const ok = Number(res.accessibleServices || 0);
-  const warn = Number(res.warnServices || 0);
-  const bad = Number(res.blockedServices || 0);
-  const unknown = Number(res.unknownServices || 0);
-  const parts = [];
-  if (ok > 0) parts.push(`${ok} reachable`);
-  if (warn > 0) parts.push(`${warn} need auth/check`);
-  if (bad > 0) parts.push(`${bad} blocked/offline`);
-  if (unknown > 0) parts.push(`${unknown} unknown`);
-  return `AI check: ${parts.join(', ') || 'completed'}`;
-}
-
-function renderAiBar(res) {
-  if (!res) return;
-  if (res.profileId) {
-    lastAiCheckedProfileId = Number(res.profileId);
-  }
-  el('aiExitBadge').textContent = `EXIT: ${res.exitIp || '—'}${res.country ? ' · ' + res.country : ''}`;
-  const speedEl = el('aiSpeedBadge');
-  if (typeof res.speedMbps === 'number' && res.speedMbps > 0) {
-    speedEl.textContent = `${res.speedMbps} Mbps`;
-    speedEl.hidden = false;
-  } else {
-    speedEl.hidden = true;
-  }
-  const services = res.services || {};
-  const chipMap = {
-    aiChipGemini: { key: 'gemini', label: 'Gemini' },
-    aiChipStudio: { key: 'aistudio', label: 'AI Studio' },
-    aiChipGpt: { key: 'chatgpt', label: 'ChatGPT' },
-    aiChipClaude: { key: 'claude', label: 'Claude' }
-  };
-  for (const [chipId, info] of Object.entries(chipMap)) {
-    const chip = el(chipId);
-    const svc = services[info.key] || { status: 'unknown', ms: 0, note: 'No probe data' };
-    const statusCls = ['ok', 'warn', 'bad', 'unknown'].includes(svc.status) ? svc.status : 'unknown';
-    chip.className = 'ai-chip ' + statusCls;
-    chip.title = svc.note || '';
-    setAiChipContent(chip, info.label, formatChipMeta(svc));
-  }
-}
-
-el('checkAiBtn').addEventListener('click', async () => {
-  if (checkingAi || busy || scanState.active) return;
-  if (!appState || appState.engine.phase !== 'ready') {
-    showToast('Engine is not ready yet');
-    return;
-  }
-  const st = String((appState.status && appState.status.state) || '').toLowerCase();
-  if (!['running', 'connected', 'started'].includes(st)) {
-    showToast('Connect to a server first');
-    return;
-  }
-
-  const seq = ++aiCheckSeq;
-  checkingAi = true;
-  const btn = el('checkAiBtn');
-  const prevText = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = 'Checking AI...';
-  showToast('Checking AI services via active tunnel...');
-
-  try {
-    // 1. Run AI & Exit IP check first without waiting for speed download
-    const res = await window.sutemiUI.checkAiAccess(false);
-    if (seq !== aiCheckSeq) return;
-    const currentSt = String((appState && appState.status && appState.status.state) || '').toLowerCase();
-    const currentRunId = Number((appState && appState.status && appState.status.runningId) || 0);
-    if (!['running', 'connected', 'started'].includes(currentSt) || (res.profileId && currentRunId && currentRunId !== Number(res.profileId))) {
-      return;
-    }
-
-    renderAiBar(res);
-    showToast(buildAiToastSummary(res));
-
-    // 2. Separately measure download speed if tunnel is reachable
-    if (res.networkReachable && typeof window.sutemiUI.measureTunnelSpeed === 'function') {
-      btn.textContent = 'Speed test...';
-      const spd = await window.sutemiUI.measureTunnelSpeed().catch(() => null);
-      if (seq !== aiCheckSeq) return;
-      const postRunId = Number((appState && appState.status && appState.status.runningId) || 0);
-      if (spd && (!spd.profileId || !postRunId || postRunId === Number(spd.profileId))) {
-        const speedEl = el('aiSpeedBadge');
-        if (spd.speedMbps > 0) {
-          speedEl.textContent = `${spd.speedMbps} Mbps`;
-          speedEl.hidden = false;
-        }
-      }
-    }
-  } catch (err) {
-    if (seq === aiCheckSeq) {
-      showToast((err && err.message) ? err.message : String(err));
-    }
-  } finally {
-    checkingAi = false;
-    btn.textContent = prevText;
-    renderMain();
-  }
-});
-
-function handleSpeedProgress(progress) {
-  const deltas = progress.deltaProfiles || {};
-  for (const [rawId, val] of Object.entries(deltas)) {
-    const p = profileById.get(Number(rawId));
-    if (!p || !val) continue;
-    if (val.country) {
-      p.country = val.country;
-      p.countryVerified = Boolean(val.countryVerified ?? true);
-    }
-    if (val.ipOut) p.ipOut = val.ipOut;
-    if (Number(val.downloadBps) > 0) p.downloadBps = Number(val.downloadBps);
-    if (Number(val.uploadBps) > 0) p.uploadBps = Number(val.uploadBps);
-    p._country = p.country || detectCountry(p.name, p.address);
-    p._countryVerified = Boolean(p.countryVerified);
-    p._countryLabel = p._country === 'WW' ? 'Unknown' : p._country;
-    const grp = groupById.get(Number(p.groupId));
-    p._search = buildProfileSearchText(p, grp ? grp.name : '');
-  }
-
-  scanState.kind = 'speed_ip';
-  scanState.active = Boolean(progress.scanning);
-  scanState.done = Number(progress.done || 0);
-  scanState.total = Number(progress.total || scanState.total || 0);
-  scanState.onlineCount = Number(progress.onlineCount || 0);
-  scanState.activeSet = new Set((progress.activeIds || []).map(Number));
-  if (Array.isArray(progress.targetIds)) {
-    scanState.targetSet = new Set(progress.targetIds.map(Number));
-  }
-  if (progress.phaseLabel) scanState.label = progress.phaseLabel;
-
-  renderMain();
-  renderScanControls();
-  renderVirtualWindow(true);
-
-  if (!progress.scanning) {
-    scanState.kind = 'latency';
-    scanState.targetSet.clear();
-    scanState.activeSet.clear();
-    scanState.orderMap.clear();
-    if (progress.cancelled) showToast(`Speed & IP stopped (${scanState.done}/${scanState.total})`);
-    else showToast(`Speed & IP done: ${scanState.onlineCount} servers measured`);
-  }
-}
-
-function startSpeedIpTest(ids) {
-  if (!appState || appState.engine.phase !== 'ready') {
-    showToast('Engine is not ready yet');
-    return;
-  }
+el('speedTestBtn').addEventListener('click', () => {
   if (scanState.active || busy) return;
-  if (!ids || ids.length === 0) {
+  const ids = selectedIds.size > 0
+    ? Array.from(selectedIds).slice(0, 24)
+    : virtualState.items.slice(0, 12).map(p => p.id);
+  if (!ids.length) {
     showToast('No servers to test');
     return;
   }
+  runAction(async () => {
+    applyStateSnapshot(await window.sutemiUI.testSpeedIp(null, ids));
+  });
+});
 
-  scanState.active = true;
-  scanState.kind = 'speed_ip';
-  scanState.label = 'Checking exit IP & speed';
-  scanState.single = false;
-  scanState.total = ids.length * 2;
-  scanState.done = 0;
-  scanState.onlineCount = 0;
-  scanState.targetName = '';
-  scanState.targetSet = new Set(ids);
-  scanState.activeSet = new Set();
-  scanState.completedMap = new Map();
-  scanState.justDoneSet = new Set();
-  scanState.orderMap = new Map();
-  virtualState.items.forEach((p, idx) => scanState.orderMap.set(p.id, idx));
+el('cancelPingBtn').addEventListener('click', () => {
+  el('cancelPingBtn').disabled = true;
+  window.sutemiUI.cancelLatency().catch(() => {});
+});
 
-  renderMain();
-  renderScanControls();
-  renderBuiltinPanel();
-  renderVirtualWindow(true);
-
-  window.sutemiUI.testSpeedIp(null, ids)
-    .then(nextState => { if (nextState) appState = nextState; })
-    .catch(err => showToast(err && err.message ? err.message : String(err)))
-    .finally(() => {
-      scanState.active = false;
-      scanState.kind = 'latency';
-      scanState.targetSet.clear();
-      scanState.activeSet.clear();
-      scanState.orderMap.clear();
-      renderAll();
-    });
-}
-
-el('speedTestBtn').addEventListener('click', () => {
-  let ids = Array.from(selectedIds);
-  if (ids.length > 24) {
-    ids = ids.slice(0, 24);
-    showToast('Testing first 24 selected servers');
-  } else if (ids.length === 0) {
-    const pool = getFilteredProfiles();
-    const alive = pool.filter(p => p.latency > 0).sort((a, b) => a.latency - b.latency);
-    ids = (alive.length > 0 ? alive : pool).slice(0, 12).map(p => p.id);
-  }
-  startSpeedIpTest(ids);
+el('searchInput').addEventListener('input', () => {
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = null;
+    renderServerList(true);
+  }, 110);
 });
 
 el('selectAllBtn').addEventListener('click', () => {
   const items = virtualState.items;
-  if (items.length === 0) return;
-
-  let allSelected = true;
-  for (const p of items) {
-    if (!selectedIds.has(p.id)) {
-      allSelected = false;
-      break;
-    }
-  }
-
+  const allSelected = items.length > 0 && items.every(p => selectedIds.has(p.id));
   if (allSelected) {
     for (const p of items) selectedIds.delete(p.id);
-    lastCheckedId = null;
   } else {
     for (const p of items) selectedIds.add(p.id);
   }
@@ -1588,117 +1755,80 @@ el('selectAllBtn').addEventListener('click', () => {
 
 el('clearSelectBtn').addEventListener('click', () => {
   selectedIds.clear();
-  lastCheckedId = null;
   renderBulkBar();
   renderVirtualWindow(true);
 });
 
-el('deleteSelectedBtn').addEventListener('click', () => runAction(async () => {
-  if (selectedIds.size === 0) return;
-  const idsToDelete = Array.from(selectedIds);
-  showToast(`Deleting ${idsToDelete.length} servers...`);
-  appState = await window.sutemiUI.deleteProfiles(idsToDelete);
-  selectedIds.clear();
-  lastCheckedId = null;
-  showToast(`Deleted ${idsToDelete.length} servers`);
-}));
-
-el('refreshBtn').addEventListener('click', () => runAction(async () => {
-  appState = await window.sutemiUI.refreshData();
-}));
-
-el('searchInput').addEventListener('input', () => {
-  if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
-  searchDebounceTimer = setTimeout(() => {
-    searchDebounceTimer = null;
-    lastCheckedId = null;
-    renderServerList(true);
-    renderScanControls();
-  }, 100);
+el('deleteSelectedBtn').addEventListener('click', () => {
+  const ids = Array.from(selectedIds);
+  if (!ids.length) return;
+  runAction(async () => {
+    selectedIds.clear();
+    applyStateSnapshot(await window.sutemiUI.deleteProfiles(ids));
+    showToast(`Deleted ${ids.length} server(s)`);
+  });
 });
 
-async function loadLogsIntoModal() {
-  try {
-    const txt = await window.sutemiUI.getLogs();
-    el('logsBox').textContent = txt || '-';
-  } catch (err) {
-    el('logsBox').textContent = String(err.message || err);
-  }
-}
-
-el('openSettingsBtn').addEventListener('click', () => {
-  el('settingsModal').classList.add('open');
-  loadLogsIntoModal();
+el('refreshBtn').addEventListener('click', () => {
+  runAction(async () => {
+    applyStateSnapshot(await window.sutemiUI.refreshData());
+    showToast('Refreshed');
+  });
 });
 
-el('closeSettingsBtn').addEventListener('click', () => el('settingsModal').classList.remove('open'));
-el('settingsModal').addEventListener('click', e => {
-  if (e.target === el('settingsModal')) el('settingsModal').classList.remove('open');
+el('serverList').addEventListener('scroll', () => {
+  if (virtualState.scrollRaf) return;
+  virtualState.scrollRaf = requestAnimationFrame(() => {
+    virtualState.scrollRaf = 0;
+    renderVirtualWindow(false);
+  });
 });
-el('refreshLogsBtn').addEventListener('click', loadLogsIntoModal);
-el('restartEngineBtn').addEventListener('click', () => runAction(async () => {
-  appState = await window.sutemiUI.restartEngine();
-  await loadLogsIntoModal();
-}));
 
-document.addEventListener('keydown', e => {
-  if (e.ctrlKey && e.shiftKey && e.code === 'KeyS') {
-    e.preventDefault();
-    const profile = getActiveProfile();
-    if (!profile) {
-      showToast('Add a server first');
-      return;
-    }
-    startLatencyScan([profile.id], profile.name);
-  } else if (e.key === 'Escape') {
+window.addEventListener('resize', () => {
+  if (resizeRaf) return;
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0;
+    if (el('serverModal').classList.contains('open')) renderVirtualWindow(false);
+  });
+});
+
+window.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
     el('serverModal').classList.remove('open');
     el('settingsModal').classList.remove('open');
+    el('doctorModal').classList.remove('open');
+  } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    const profile = getActiveProfile();
+    if (profile) startLatencyScan([profile.id], profile.name);
   }
 });
 
-window.sutemiUI.onStateChanged(nextState => {
-  appState = nextState;
-  rebuildStateIndexes();
-  if (appState && appState.engine && appState.engine.phase !== 'ready' && scanState.active) {
-    scanState.active = false;
-    scanState.activeSet.clear();
-    scanState.orderMap.clear();
-  }
-  if (scanState.active) {
-    if (scanState.kind === 'latency') {
-      for (const [id, lat] of scanState.completedMap.entries()) {
-        const p = profileById.get(id);
-        if (p) p.latency = lat;
-      }
-    }
-    renderMain();
-    renderScanControls();
-    updateVisibleScanRows();
-  } else {
-    renderAll();
-  }
-});
-
+// Live traffic speed polling (1.5s)
 setInterval(async () => {
-  if (document.hidden || livePolling || !appState || appState.engine.phase !== 'ready') return;
+  if (livePolling || !appState) return;
   const st = String((appState.status && appState.status.state) || '').toLowerCase();
   if (!['running', 'connected', 'started'].includes(st)) return;
   livePolling = true;
   try {
-    const stats = await window.sutemiUI.getLiveStats();
-    el('downValue').innerHTML = formatRate(stats.downloadBps);
-    el('upValue').innerHTML = formatRate(stats.uploadBps);
+    const live = await window.sutemiUI.getLiveStats();
+    if (live && live.connected) {
+      renderRateTo(el('downValue'), live.downBps);
+      renderRateTo(el('upValue'), live.upBps);
+    }
   } catch (_) {
   } finally {
     livePolling = false;
   }
 }, 1500);
 
-(async () => {
+// Initial hydration
+(async function init() {
   try {
-    appState = await window.sutemiUI.getState();
+    applyStateSnapshot(await window.sutemiUI.getState());
     renderAll();
   } catch (err) {
-    el('notice').textContent = 'Failed to load state: ' + (err && err.message ? err.message : String(err));
+    el('engineText').textContent = 'Core error';
+    el('notice').textContent = (err && err.message) ? err.message : String(err);
   }
 })();

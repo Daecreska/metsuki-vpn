@@ -1,17 +1,103 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-pub const API_ADDR: &str = "127.0.0.1:9095";
-pub const DEFAULT_PROXY_ENDPOINT_FALLBACK: &str = "127.0.0.1:2080";
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoreKind {
+    #[default]
+    SingBox,
+    Xray,
+}
 
-pub const SCAN_CONCURRENCY: usize = 24;
-pub const SCAN_TIMEOUT_MS: u64 = 3500;
-pub const MAX_PING_MS: i64 = 2200;
-pub const TCP_FAST_MS: i64 = 250;
-pub const REAL_TEST_URL: &str = "https://www.gstatic.com/generate_204";
-pub const SMART_IMPORT_LIMIT: usize = 120;
-pub const AUTO_PRUNE_TEST_LIMIT: usize = 160;
+impl CoreKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CoreKind::SingBox => "sing-box",
+            CoreKind::Xray => "xray",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "xray" | "xray-core" => CoreKind::Xray,
+            _ => CoreKind::SingBox,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AiStatus {
+    #[default]
+    Unknown,
+    Clean,
+    Warn,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProfile {
+    pub id: i64,
+    pub group_id: i64,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub protocol: String,
+    pub address: String,
+    pub port: u16,
+    #[serde(default)]
+    pub raw_uri: String,
+    #[serde(default)]
+    pub singbox_outbound: Value,
+    #[serde(default)]
+    pub sni: String,
+    #[serde(default)]
+    pub insecure: bool,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub country_verified: bool,
+    #[serde(default)]
+    pub latency: Option<i64>,
+    #[serde(default)]
+    pub download_bps: u64,
+    #[serde(default)]
+    pub upload_bps: u64,
+    #[serde(default)]
+    pub ip_out: String,
+    #[serde(default)]
+    pub asn: String,
+    #[serde(default)]
+    pub ai_status: AiStatus,
+    #[serde(default)]
+    pub ai_trust_score: Option<u8>,
+    #[serde(default)]
+    pub ai_checked_at: Option<i64>,
+    #[serde(default)]
+    pub quarantined: bool,
+    #[serde(default)]
+    pub added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerGroup {
+    pub id: i64,
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub is_builtin: bool,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub smart_filtered: bool,
+    #[serde(default)]
+    pub strict_tls: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,475 +106,313 @@ pub struct BuiltinSource {
     pub name: String,
     pub desc: String,
     pub url: String,
-}
-
-pub fn builtin_sources() -> Vec<BuiltinSource> {
-    vec![
-        BuiltinSource {
-            id: "radikal-top100".to_string(),
-            name: "Raydikalx Top 100 (15m)".to_string(),
-            desc: "100 fastest 3x HTTP-verified nodes (every 15 min)".to_string(),
-            url: "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/top100.txt".to_string(),
-        },
-        BuiltinSource {
-            id: "radikal-fast".to_string(),
-            name: "Raydikalx Fast <800ms (15m)".to_string(),
-            desc: "750+ fast verified nodes <800ms (every 15 min)".to_string(),
-            url: "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/fast/configs.txt".to_string(),
-        },
-        BuiltinSource {
-            id: "radikal-secure".to_string(),
-            name: "Raydikalx Secure TLS (15m)".to_string(),
-            desc: "1000+ verified Reality/TLS nodes (every 15 min)".to_string(),
-            url: "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/secure/configs.txt".to_string(),
-        },
-        BuiltinSource {
-            id: "openray-top100".to_string(),
-            name: "OpenRay Top 100 (1h)".to_string(),
-            desc: "Top 100 Xray/sing-box checked nodes (hourly)".to_string(),
-            url: "https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/main_top100_checked.txt".to_string(),
-        },
-        BuiltinSource {
-            id: "openray-valid".to_string(),
-            name: "OpenRay Global Valid (1h)".to_string(),
-            desc: "Full Xray-verified global pool (hourly)".to_string(),
-            url: "https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/all_valid_proxies.txt".to_string(),
-        },
-        BuiltinSource {
-            id: "delta-vless".to_string(),
-            name: "Delta Xray-Tested VLESS".to_string(),
-            desc: "700+ Xray-validated VLESS & Reality nodes".to_string(),
-            url: "https://raw.githubusercontent.com/Delta-Kronecker/V2ray-Config/refs/heads/main/config/protocols/vless.txt".to_string(),
-        },
-        BuiltinSource {
-            id: "igareck-black-all".to_string(),
-            name: "Igareck Black SS+All (RU)".to_string(),
-            desc: "Most resilient multi-protocol mix for Russia (2-4h)".to_string(),
-            url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_SS%2BAll_RUS.txt".to_string(),
-        },
-        BuiltinSource {
-            id: "igareck-black-vless".to_string(),
-            name: "Igareck Black VLESS (RU)".to_string(),
-            desc: "Full VLESS list tested in Russia (2-4h)".to_string(),
-            url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS.txt".to_string(),
-        },
-    ]
-}
-
-pub fn default_proxy_endpoint() -> String {
-    std::env::var("SUTEMI_SYSTEM_PROXY")
-        .or_else(|_| std::env::var("THRONE_SYSTEM_PROXY"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_PROXY_ENDPOINT_FALLBACK.to_string())
-}
-
-pub fn is_connected_state(state: &str) -> bool {
-    matches!(state.to_ascii_lowercase().as_str(), "running" | "connected" | "started")
-}
-
-pub fn is_finished_job_state(state: &str) -> bool {
-    matches!(
-        state.to_ascii_lowercase().as_str(),
-        "done" | "finished" | "completed" | "succeeded" | "failed" | "error" | "cancelled" | "canceled"
-    )
+    pub tier: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EngineState {
+pub struct LeakGuardConfig {
+    #[serde(default = "default_true")]
+    pub force_doh: bool,
+    #[serde(default = "default_doh_url")]
+    pub doh_url: String,
+    #[serde(default = "default_true")]
+    pub block_ipv6: bool,
+    #[serde(default = "default_true")]
+    pub block_ads_trackers: bool,
+    #[serde(default)]
+    pub kill_switch_strict: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_doh_url() -> String {
+    "https://1.1.1.1/dns-query".to_string()
+}
+
+impl Default for LeakGuardConfig {
+    fn default() -> Self {
+        Self {
+            force_doh: true,
+            doh_url: default_doh_url(),
+            block_ipv6: true,
+            block_ads_trackers: true,
+            kill_switch_strict: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPreferences {
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub core_kind: CoreKind,
+    #[serde(default = "default_true")]
+    pub auto_failover: bool,
+    #[serde(default = "default_true")]
+    pub smart_filter_default: bool,
+    #[serde(default)]
+    pub strict_tls_default: bool,
+    #[serde(default)]
+    pub leak_guard: LeakGuardConfig,
+}
+
+fn default_mode() -> String {
+    "proxy".to_string()
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            mode: default_mode(),
+            core_kind: CoreKind::SingBox,
+            auto_failover: true,
+            smart_filter_default: true,
+            strict_tls_default: false,
+            leak_guard: LeakGuardConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedState {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_next_id")]
+    pub next_profile_id: i64,
+    #[serde(default = "default_next_group_id")]
+    pub next_group_id: i64,
+    #[serde(default)]
+    pub selected_profile_id: Option<i64>,
+    #[serde(default)]
+    pub preferences: AppPreferences,
+    #[serde(default)]
+    pub groups: Vec<ServerGroup>,
+    #[serde(default)]
+    pub profiles: Vec<ServerProfile>,
+}
+
+fn default_schema_version() -> u32 {
+    2
+}
+
+fn default_next_id() -> i64 {
+    1
+}
+
+fn default_next_group_id() -> i64 {
+    2
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            next_profile_id: 1,
+            next_group_id: 2,
+            selected_profile_id: None,
+            preferences: AppPreferences::default(),
+            groups: vec![ServerGroup {
+                id: 1,
+                name: "Personal".to_string(),
+                url: String::new(),
+                updated_at: 0,
+                is_builtin: false,
+                source_id: None,
+                smart_filtered: false,
+                strict_tls: false,
+            }],
+            profiles: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyBackup {
+    pub active_by_sutemi: bool,
+    pub proxy_enable: u32,
+    pub proxy_server: String,
+    pub proxy_override: String,
+    pub auto_config_url: String,
+    pub saved_at: i64,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineMeta {
     pub phase: String,
     pub message: String,
+    pub core_kind: CoreKind,
+    pub core_version: String,
+    pub singbox_available: bool,
+    pub xray_available: bool,
+    pub wintun_available: bool,
+    pub core_path: String,
 }
 
-impl Default for EngineState {
-    fn default() -> Self {
-        Self {
-            phase: "starting".to_string(),
-            message: "Starting Sutemi engine...".to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct NormalizedStatus {
+pub struct TunnelStatus {
     pub state: String,
     pub running_id: Option<i64>,
-    pub running_name: String,
-    pub tun: bool,
     pub version: String,
-    pub tun_conflict: String,
-    pub degraded: String,
-    pub capabilities: Option<Value>,
-    pub inbound: Option<Value>,
+    pub tun_active: bool,
+    pub tun_conflict: Option<String>,
+    pub degraded: Option<String>,
+    pub failover_count: u32,
+    pub last_failover_reason: Option<String>,
+    pub connected_since: Option<i64>,
 }
 
-impl Default for NormalizedStatus {
-    fn default() -> Self {
-        Self {
-            state: "stopped".to_string(),
-            running_id: None,
-            running_name: String::new(),
-            tun: false,
-            version: String::new(),
-            tun_conflict: String::new(),
-            degraded: String::new(),
-            capabilities: None,
-            inbound: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NormalizedGroup {
-    pub id: i64,
-    pub name: String,
-    pub url: String,
-    pub archive: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NormalizedProfile {
-    pub id: i64,
-    pub group_id: i64,
-    pub name: String,
-    #[serde(rename = "type")]
-    pub profile_type: String,
-    pub address: String,
-    pub port: Option<u16>,
-    pub latency: Option<i64>,
-    pub latency_at: i64,
-    pub download_bps: i64,
-    pub upload_bps: i64,
-    pub country: String,
-    pub country_verified: bool,
-    pub ip_out: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SmartSubMeta {
     pub url: String,
-    pub name: String,
-    pub updated_at: u64,
-    pub raw_count: usize,
-    pub kept_count: usize,
+    pub updated_at: i64,
+    pub count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FullSnapshot {
-    pub engine: EngineState,
-    pub status: NormalizedStatus,
-    pub groups: Vec<NormalizedGroup>,
-    pub profiles: Vec<NormalizedProfile>,
+    pub engine: EngineMeta,
+    pub status: TunnelStatus,
     pub mode: String,
     pub system_proxy_active: bool,
     pub proxy_endpoint: String,
+    pub clash_api_endpoint: String,
+    pub preferences: AppPreferences,
+    pub groups: Vec<ServerGroup>,
+    pub profiles: Vec<ServerProfile>,
     pub builtin_sources: Vec<BuiltinSource>,
     pub smart_subs: HashMap<String, SmartSubMeta>,
-    pub logs: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportResponse {
-    #[serde(flatten)]
-    pub snapshot: FullSnapshot,
+    pub selected_profile_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub import_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct LatencyProgressPayload {
+pub struct LiveStats {
+    pub connected: bool,
+    pub running_id: Option<i64>,
+    pub down_bps: u64,
+    pub up_bps: u64,
+    pub total_down_bytes: u64,
+    pub total_up_bytes: u64,
+    pub active_connections: usize,
+    pub latency_ms: Option<i64>,
+    pub failover_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencyProgressEvent {
     pub kind: String,
     pub scanning: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cancelled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub single: Option<bool>,
+    pub single: bool,
+    pub cancelled: bool,
     pub total: usize,
     pub done: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub online_count: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase_label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_ids: Option<Vec<i64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_ids: Option<Vec<i64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delta_completed: Option<HashMap<String, i64>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delta_profiles: Option<HashMap<String, Value>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LiveStats {
-    pub download_bps: i64,
-    pub upload_bps: i64,
+    pub online_count: usize,
+    pub label: String,
+    #[serde(default)]
+    pub active_ids: Vec<i64>,
+    #[serde(default)]
+    pub target_ids: Vec<i64>,
+    #[serde(default)]
+    pub delta_completed: HashMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MeasureSpeedResult {
-    pub profile_id: i64,
-    pub speed_mbps: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceCheckStatus {
-    pub status: String,
-    pub ms: u64,
+pub struct FailoverEvent {
+    pub from_id: i64,
+    pub from_name: String,
+    pub to_id: i64,
+    pub to_name: String,
     pub reason: String,
-    pub note: String,
+    pub switch_ms: u64,
+    pub timestamp: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AiServicesMap {
-    pub gemini: ServiceCheckStatus,
-    pub aistudio: ServiceCheckStatus,
-    pub chatgpt: ServiceCheckStatus,
-    pub claude: ServiceCheckStatus,
+pub struct AiServiceCheck {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub http_code: Option<u16>,
+    pub latency_ms: Option<u64>,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AiCheckResult {
-    pub check_completed: bool,
-    pub ok: bool,
-    pub network_reachable: bool,
-    pub accessible_services: usize,
-    pub warn_services: usize,
-    pub blocked_services: usize,
-    pub unknown_services: usize,
-    pub profile_id: Option<i64>,
+pub struct AiCheckReport {
+    pub tested_profile_id: Option<i64>,
     pub exit_ip: String,
     pub country: String,
-    pub colo: String,
-    pub speed_mbps: Option<f64>,
-    pub checked_at: u64,
-    pub services: AiServicesMap,
+    pub country_name: String,
+    pub asn: String,
+    pub isp: String,
+    pub trust_score: u8,
+    pub max_score: u8,
+    pub ai_status: AiStatus,
+    pub quarantined: bool,
+    pub download_mbps: Option<f64>,
+    pub services: Vec<AiServiceCheck>,
+    pub checked_at: i64,
 }
 
-#[derive(Debug, Clone)]
-pub struct PruneStats {
-    pub total_tested: usize,
-    pub passed_ids: Vec<i64>,
-    pub failed_ids: Vec<i64>,
-    pub unknown_ids: Vec<i64>,
-    pub kept_count: usize,
-    pub removed_count: usize,
-    pub unknown_count: usize,
-    pub skipped_too_many: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct SmartImportResult {
-    pub fallback_to_raw: bool,
-    pub group_id: i64,
-    pub raw_count: usize,
-    pub alive_tcp_count: usize,
-    pub kept_count: usize,
-    pub removed_count: usize,
-    pub unknown_count: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProxyMeta {
-    pub line: String,
-    pub proto: String,
-    pub host: String,
-    pub port: u16,
-    pub is_udp: bool,
-    pub country: String,
-    pub name: String,
-    pub score: i32,
-    pub dedup_key: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct CuratedResult {
-    pub lines: Vec<String>,
-    pub total_raw: usize,
-    pub parsed_count: usize,
-    pub alive_tcp_count: usize,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ImportPayload {
-    pub text: Value,
-    #[serde(default)]
-    pub group_id: Option<Value>,
-    #[serde(default)]
-    pub smart_filter: Option<bool>,
-    #[serde(default)]
-    pub strict_tls: Option<bool>,
+pub struct DoctorCheckItem {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub summary: String,
+    pub detail: String,
+    pub latency_ms: Option<u64>,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BuiltinArg {
-    pub source_id: Option<String>,
-    #[serde(default)]
-    pub smart_filter: Option<bool>,
-    #[serde(default)]
-    pub strict_tls: Option<bool>,
+pub struct NetworkDoctorReport {
+    pub checked_at: i64,
+    pub overall: String,
+    pub isp_fingerprint: String,
+    pub recommended_strict_tls: bool,
+    pub recommended_mode: String,
+    pub recommended_core: CoreKind,
+    pub recommended_actions: Vec<String>,
+    pub stuck_proxy_detected: bool,
+    pub checks: Vec<DoctorCheckItem>,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ScanPayload {
-    #[serde(default)]
-    pub group_id: Option<Value>,
-    #[serde(default)]
-    pub profile_ids: Option<Value>,
+pub struct SpeedMeasureResult {
+    pub download_mbps: f64,
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+    pub source: String,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CheckAiPayload {
-    #[serde(default)]
-    pub with_speed: Option<bool>,
-}
-
-pub fn parse_positive_id(value: &Value, label: &str) -> Result<i64, String> {
-    if value.is_boolean() || value.is_null() {
-        return Err(format!("Invalid {label}"));
-    }
-    let num = match value {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                trimmed.parse::<f64>().ok()
-            }
-        }
-        _ => None,
-    };
-    match num {
-        Some(n) if n.is_finite() && n.fract() == 0.0 && n > 0.0 && n <= (i64::MAX as f64) => {
-            Ok(n as i64)
-        }
-        _ => Err(format!("Invalid {label}")),
-    }
-}
-
-pub fn parse_group_id(value: Option<&Value>, allow_null: bool) -> Result<Option<i64>, String> {
-    match value {
-        None | Some(Value::Null) => {
-            if allow_null {
-                Ok(None)
-            } else {
-                Err("Invalid group ID".to_string())
-            }
-        }
-        Some(Value::String(s)) if s.trim().is_empty() => {
-            if allow_null {
-                Ok(None)
-            } else {
-                Err("Invalid group ID".to_string())
-            }
-        }
-        Some(v) => {
-            if v.is_boolean() {
-                return Err("Invalid group ID".to_string());
-            }
-            let num = match v {
-                Value::Number(n) => n.as_f64(),
-                Value::String(s) => s.trim().parse::<f64>().ok(),
-                _ => None,
-            };
-            match num {
-                Some(n) if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n <= (i64::MAX as f64) => {
-                    Ok(Some(n as i64))
-                }
-                _ => Err("Invalid group ID".to_string()),
-            }
-        }
-    }
-}
-
-pub fn parse_scan_payload(payload: Option<Value>) -> Result<(Option<i64>, Option<Vec<i64>>), String> {
-    let Some(val) = payload else {
-        return Ok((None, None));
-    };
-    if val.is_null() {
-        return Ok((None, None));
-    }
-    let obj = val.as_object().ok_or_else(|| "Invalid scan payload".to_string())?;
-    let group_id = parse_group_id(obj.get("groupId"), true)?;
-    let profile_ids = match obj.get("profileIds") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let arr = v.as_array().ok_or_else(|| "Invalid profileIds list".to_string())?;
-            if arr.len() > 50_000 {
-                return Err("Too many profile IDs".to_string());
-            }
-            let mut ids = Vec::with_capacity(arr.len());
-            for item in arr {
-                ids.push(parse_positive_id(item, "profile ID")?);
-            }
-            Some(ids)
-        }
-    };
-    Ok((group_id, profile_ids))
-}
-
-pub fn to_finite_int(val: Option<&Value>) -> Option<i64> {
-    let v = val?;
-    match v {
-        Value::Null | Value::Bool(_) => None,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Some(i)
-            } else {
-                n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)
-            }
-        }
-        Value::String(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                None
-            } else {
-                t.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)
-            }
-        }
-        _ => None,
-    }
-}
-
-pub fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-#[allow(dead_code)]
-pub fn dedup_positive_ids(ids: &[i64]) -> Vec<i64> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for &id in ids {
-        if id > 0 && seen.insert(id) {
-            out.push(id);
-        }
-    }
-    out
+pub struct WindowsProxyInspection {
+    pub enabled: bool,
+    pub server: String,
+    pub override_list: String,
+    pub auto_config_url: String,
+    pub stuck_loopback: bool,
+    pub stale_backup_present: bool,
 }

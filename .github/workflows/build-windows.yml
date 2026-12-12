@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows x64 (Tauri v2)
+    name: Build Windows x64 (Sutemi Tauri v2 + sing-box)
     runs-on: windows-latest
 
     steps:
@@ -26,19 +26,15 @@ jobs:
       - name: Install npm dependencies & validate JS syntax
         shell: pwsh
         run: |
-          npm install --no-audit --no-fund
+          if (Test-Path package-lock.json) {
+            npm ci --no-audit --no-fund
+          } else {
+            npm install --no-audit --no-fund
+          }
           if ($LASTEXITCODE -ne 0) { throw "npm dependency installation failed with exit code $LASTEXITCODE" }
 
-          if (Test-Path server.js) {
-            node --check server.js
-            if ($LASTEXITCODE -ne 0) { throw "node --check server.js failed" }
-          }
-
-          node --check src/web-bridge.js
-          if ($LASTEXITCODE -ne 0) { throw "node --check src/web-bridge.js failed" }
-
-          node --check src/renderer.js
-          if ($LASTEXITCODE -ne 0) { throw "node --check src/renderer.js failed" }
+          npm run lint
+          if ($LASTEXITCODE -ne 0) { throw "JS syntax validation failed" }
 
       - name: Setup Rust stable toolchain & Clippy
         uses: dtolnay/rust-toolchain@stable
@@ -50,7 +46,7 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Ensure Throne & thronectl Windows binaries in runtime/
+      - name: Download clean sing-box & Wintun Windows x64 binaries into runtime/core/
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -60,10 +56,9 @@ jobs:
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
           $Root = (Get-Location).Path
-          $ThroneDir = Join-Path $Root "runtime\throne"
-          $CliDir = Join-Path $Root "runtime\bin"
-          $TempDir = Join-Path $env:RUNNER_TEMP ("sutemi-runtime-" + [guid]::NewGuid().ToString("N"))
-          New-Item -ItemType Directory -Force -Path $ThroneDir, $CliDir, $TempDir | Out-Null
+          $CoreDir = Join-Path $Root "runtime\core"
+          $TempDir = Join-Path $env:RUNNER_TEMP ("sutemi-core-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $CoreDir, $TempDir | Out-Null
 
           function Get-GitHubReleaseAsset([string]$Repo, [string]$Tag, [string]$Pattern, [string]$Destination) {
             $api = if ($Tag) {
@@ -78,55 +73,62 @@ jobs:
             if ($env:GH_TOKEN) {
               $apiHeaders["Authorization"] = "Bearer $($env:GH_TOKEN)"
             }
-
             $release = Invoke-RestMethod -Uri $api -Headers $apiHeaders
             $asset = $release.assets | Where-Object { $_.name -match $Pattern } | Select-Object -First 1
             if (-not $asset) {
               $names = ($release.assets | ForEach-Object { $_.name }) -join "`n - "
-              throw "No matching ZIP asset for pattern '$Pattern' in $Repo ($($release.tag_name)). Available assets:`n - $names"
+              throw "No matching ZIP asset for '$Pattern' in $Repo ($($release.tag_name)). Available:`n - $names"
             }
             Write-Host ("Downloading " + $asset.name + " (" + [math]::Round($asset.size / 1MB, 1) + " MB)...")
             Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $Destination -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
-          }
-
-          function Expand-ExeFromZip([string]$ZipPath, [string]$TargetDir, [string]$ExeName) {
-            $extract = Join-Path $TempDir ([guid]::NewGuid().ToString("N"))
-            New-Item -ItemType Directory -Force -Path $extract | Out-Null
-            Expand-Archive -LiteralPath $ZipPath -DestinationPath $extract -Force
-            $found = Get-ChildItem -Path $extract -Filter $ExeName -File -Recurse | Select-Object -First 1
-            if (-not $found) {
-              throw "$ExeName was not found inside $ZipPath"
-            }
-            Copy-Item -Path (Join-Path $found.DirectoryName "*") -Destination $TargetDir -Recurse -Force
+            return $release.tag_name
           }
 
           try {
-            $throneExe = Join-Path $ThroneDir "Throne.exe"
-            if (-not (Test-Path $throneExe)) {
-              Write-Host "Downloading official Throne 1.4.1 (Windows x64)..."
-              $throneZip = Join-Path $TempDir "throne.zip"
-              Get-GitHubReleaseAsset "throneproj/Throne" "1.4.1" '(?i)windows(?!.*legacy)(?!.*arm64).*(amd64|x64|64)\.zip$' $throneZip
-              Expand-ExeFromZip $throneZip $ThroneDir "Throne.exe"
-            } else {
-              Write-Host "Throne.exe already present in runtime\throne"
+            $singBoxExe = Join-Path $CoreDir "sing-box.exe"
+            $sbTag = "latest"
+            if (-not (Test-Path $singBoxExe)) {
+              $sbZip = Join-Path $TempDir "sing-box.zip"
+              $sbTag = Get-GitHubReleaseAsset "SagerNet/sing-box" "" '(?i)sing-box-.*-windows-amd64\.zip$' $sbZip
+              $sbExtract = Join-Path $TempDir "sb"
+              Expand-Archive -LiteralPath $sbZip -DestinationPath $sbExtract -Force
+              $found = Get-ChildItem -Path $sbExtract -Filter "sing-box.exe" -File -Recurse | Select-Object -First 1
+              if (-not $found) { throw "sing-box.exe was not found in release zip" }
+              Copy-Item -LiteralPath $found.FullName -Destination $singBoxExe -Force
+              $lic = Get-ChildItem -Path $found.DirectoryName -Filter "LICENSE*" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($lic) {
+                Copy-Item -LiteralPath $lic.FullName -Destination (Join-Path $CoreDir "LICENSE-sing-box.txt") -Force
+              }
             }
 
-            $ctlExe = Join-Path $CliDir "thronectl.exe"
-            if (-not (Test-Path $ctlExe)) {
-              Write-Host "Downloading latest official thronectl (Windows amd64)..."
-              $cliZip = Join-Path $TempDir "thronectl.zip"
-              Get-GitHubReleaseAsset "throneproj/Throne-api" "" '(?i)windows(?!.*arm64).*(amd64|x64)\.zip$' $cliZip
-              Expand-ExeFromZip $cliZip $CliDir "thronectl.exe"
-            } else {
-              Write-Host "thronectl.exe already present in runtime\bin"
+            $wintunDll = Join-Path $CoreDir "wintun.dll"
+            if (-not (Test-Path $wintunDll)) {
+              try {
+                $wtZip = Join-Path $TempDir "wintun.zip"
+                Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wtZip -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
+                $wtExtract = Join-Path $TempDir "wt"
+                Expand-Archive -LiteralPath $wtZip -DestinationPath $wtExtract -Force
+                $dll = Get-ChildItem -Path $wtExtract -Filter "wintun.dll" -File -Recurse | Where-Object { $_.DirectoryName -match 'amd64' } | Select-Object -First 1
+                if ($dll) {
+                  Copy-Item -LiteralPath $dll.FullName -Destination $wintunDll -Force
+                }
+              } catch {
+                Write-Host "Warning: Wintun fetch failed ($($_.Exception.Message)); continuing without bundled wintun.dll."
+              }
             }
 
-            if (-not (Test-Path $throneExe)) { throw "Missing required binary: $throneExe" }
-            if (-not (Test-Path $ctlExe)) { throw "Missing required binary: $ctlExe" }
+            @(
+              "Sutemi Bundled Open-Source Core Components"
+              "=========================================="
+              "1. sing-box ($sbTag) - https://github.com/SagerNet/sing-box (GPL-3.0-or-later)"
+              "2. Wintun (0.14.1) - https://www.wintun.net/ (GPL-2.0 / Prebuilt Signed Binary)"
+            ) | Set-Content -LiteralPath (Join-Path $CoreDir "NOTICE.txt") -Encoding UTF8
 
-            Write-Host "Runtime files ready:"
-            Write-Host (" - " + $throneExe + " (" + [math]::Round((Get-Item $throneExe).Length / 1MB, 1) + " MB)")
-            Write-Host (" - " + $ctlExe + " (" + [math]::Round((Get-Item $ctlExe).Length / 1MB, 1) + " MB)")
+            if (-not (Test-Path $singBoxExe)) { throw "Missing required core binary: $singBoxExe" }
+            Write-Host "Clean core runtime files ready:"
+            Get-ChildItem -Path $CoreDir -File | ForEach-Object {
+              Write-Host (" - " + $_.Name + " (" + [math]::Round($_.Length / 1MB, 2) + " MB)")
+            }
           }
           finally {
             Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -139,7 +141,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo check failed with exit code $LASTEXITCODE" }
 
           cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
-          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with compilation errors (exit code $LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
 
       - name: Build Windows NSIS installer (Tauri v2)
         shell: pwsh
@@ -152,13 +154,10 @@ jobs:
             throw "Generated installer.nsi not found under src-tauri\target\release\nsis"
           }
           $nsiText = Get-Content -LiteralPath $nsi.FullName -Raw
-          if ($nsiText -notmatch "Throne\.exe") {
-            throw "NSIS installer script does not include Throne.exe! Check bundle.resources in src-tauri/tauri.conf.json."
+          if ($nsiText -notmatch "sing-box\.exe") {
+            throw "NSIS installer script does not include sing-box.exe! Check bundle.resources in src-tauri/tauri.conf.json."
           }
-          if ($nsiText -notmatch "thronectl\.exe") {
-            throw "NSIS installer script does not include thronectl.exe! Check bundle.resources in src-tauri/tauri.conf.json."
-          }
-          Write-Host "Verified Throne.exe and thronectl.exe are bundled inside $($nsi.FullName)."
+          Write-Host "Verified sing-box.exe is bundled inside $($nsi.FullName)."
 
       - name: Upload Windows NSIS installer (.exe)
         uses: actions/upload-artifact@v4

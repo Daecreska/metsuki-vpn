@@ -1,8 +1,8 @@
 [package]
 name = "sutemi"
-version = "1.0.0"
-description = "Modern Windows desktop UI for the official Throne headless engine"
-authors = ["Local"]
+version = "2.0.0"
+description = "Sutemi standalone next-gen VPN client powered by Tauri v2, Rust, and clean sing-box/xray cores"
+authors = ["Sutemi"]
 license = "MIT"
 edition = "2021"
 rust-version = "1.77"
@@ -22,12 +22,14 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "gzip", "deflate", "brotli", "json", "cookies"] }
 url = "2"
 base64 = "0.22"
 fancy-regex = "0.14"
 once_cell = "1"
 chrono = { version = "0.4", features = ["clock"] }
+getrandom = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

@@ -1,272 +1,884 @@
-use crate::checker::{check_ai_and_ip_internal, measure_tunnel_speed_internal};
-use crate::engine::{
-    cancel_active_latency_scan, delete_profiles_chunked, get_live_stats_inner, get_logs_inner,
-    handle_connect_inner, handle_disconnect_inner, handle_set_mode_inner, refresh_snapshot_inner,
-    run_ctl, start_engine, stop_engine_gracefully, AppEngineState,
-};
-use crate::scanner::{
-    handle_add_builtin_inner, handle_import_inner, run_latency_test_inner,
-    run_speed_and_ip_test_inner,
-};
-use crate::storage::update_ui_state;
+use crate::ai_radar::{measure_tunnel_speed, run_ai_trust_radar};
+use crate::core_manager::push_log;
+use crate::country::country_tier_score;
+use crate::network_doctor::run_network_doctor;
+use crate::network_probe::{race_top_candidates, run_latency_scan, run_speed_ip_scan};
+use crate::proxy_guard::disable_system_proxy;
+use crate::state::builtin_sources;
+use crate::subscription::import_text_or_url;
 use crate::types::{
-    is_connected_state, parse_group_id, parse_positive_id, parse_scan_payload, AiCheckResult,
-    FullSnapshot, ImportResponse, LiveStats, MeasureSpeedResult,
+    AiCheckReport, CoreKind, FullSnapshot, LiveStats, NetworkDoctorReport, ServerGroup,
+    ServerProfile, SpeedMeasureResult,
 };
-use serde_json::Value;
-use std::sync::atomic::Ordering;
+use crate::SharedEngine;
+use chrono::Utc;
+use std::collections::HashSet;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tokio_util::sync::CancellationToken;
 
 #[tauri::command]
-pub async fn app_get_state(state: State<'_, Arc<AppEngineState>>) -> Result<FullSnapshot, String> {
-    Ok(state.get_full_snapshot())
+pub async fn app_get_state(engine: State<'_, Arc<SharedEngine>>) -> Result<FullSnapshot, String> {
+    Ok(engine.build_snapshot(None).await)
 }
 
 #[tauri::command]
-pub async fn app_refresh(state: State<'_, Arc<AppEngineState>>) -> Result<FullSnapshot, String> {
-    let _lock = state.mutation_lock.lock().await;
-    Ok(refresh_snapshot_inner(&state, None).await)
+pub async fn app_refresh(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+) -> Result<FullSnapshot, String> {
+    engine.probe_core_environment().await;
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-pub async fn app_live(state: State<'_, Arc<AppEngineState>>) -> Result<LiveStats, String> {
-    Ok(get_live_stats_inner(&state).await)
+pub async fn app_live(engine: State<'_, Arc<SharedEngine>>) -> Result<LiveStats, String> {
+    Ok(engine.live_stats.lock().await.clone())
 }
 
 #[tauri::command]
 pub async fn app_connect(
-    state: State<'_, Arc<AppEngineState>>,
-    profile_id: Option<Value>,
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    profile_id: Option<i64>,
 ) -> Result<FullSnapshot, String> {
-    if let Some(ref val) = profile_id {
-        if !val.is_null() && val.as_str() != Some("last") {
-            parse_positive_id(val, "profile ID")?;
+    let chosen_id = if let Some(id) = profile_id {
+        id
+    } else {
+        let p = engine.persisted.lock().await;
+        p.selected_profile_id
+            .or_else(|| p.profiles.first().map(|n| n.id))
+            .ok_or_else(|| "No servers available. Import a subscription or URI first.".to_string())?
+    };
+
+    engine.connect_inner(chosen_id).await?;
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
+}
+
+/// Connection Racing: probes top-10 candidate servers in parallel and immediately connects to the fastest live exit.
+#[tauri::command]
+pub async fn app_connect_fastest(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    group_id: Option<i64>,
+) -> Result<FullSnapshot, String> {
+    let singbox_bin = engine
+        .paths
+        .resolve_core_binary(CoreKind::SingBox)
+        .ok_or_else(|| "sing-box.exe not found in runtime/core/. Run setup.ps1.".to_string())?;
+
+    let mut candidates: Vec<ServerProfile> = {
+        let p = engine.persisted.lock().await;
+        p.profiles
+            .iter()
+            .filter(|node| group_id.map(|g| node.group_id == g).unwrap_or(true))
+            .cloned()
+            .collect()
+    };
+
+    if candidates.is_empty() {
+        return Err("No servers available for Connection Racing".into());
+    }
+
+    candidates.sort_by_key(|p| {
+        let lat = match p.latency {
+            Some(ms) if ms > 0 => ms,
+            Some(ms) if ms < 0 => 50_000,
+            _ => 5_000,
+        };
+        let quarantine_penalty = if p.quarantined { 10_000 } else { 0 };
+        let tier_bonus = country_tier_score(&p.country) as i64 * 2;
+        lat + quarantine_penalty - tier_bonus
+    });
+
+    push_log(
+        &engine.logs,
+        format!(
+            "Connection Racing: probing top {} candidate servers in parallel...",
+            candidates.len().min(10)
+        ),
+    );
+
+    let (winner_id, winner_ms) =
+        race_top_candidates(&singbox_bin, &engine.paths, &candidates, Arc::clone(&engine.logs))
+            .await?;
+
+    {
+        let mut p = engine.persisted.lock().await;
+        if let Some(node) = p.profiles.iter_mut().find(|n| n.id == winner_id) {
+            node.latency = Some(winner_ms);
         }
     }
-    let _lock = state.mutation_lock.lock().await;
-    handle_connect_inner(&state, profile_id.as_ref()).await
+
+    push_log(
+        &engine.logs,
+        format!("Connection Racing winner: profile #{winner_id} ({winner_ms} ms)"),
+    );
+
+    engine.connect_inner(winner_id).await?;
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-pub async fn app_disconnect(state: State<'_, Arc<AppEngineState>>) -> Result<FullSnapshot, String> {
-    let _lock = state.mutation_lock.lock().await;
-    handle_disconnect_inner(&state).await
+pub async fn app_disconnect(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+) -> Result<FullSnapshot, String> {
+    engine.disconnect_inner().await?;
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub async fn app_set_mode(
-    state: State<'_, Arc<AppEngineState>>,
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
     mode: String,
 ) -> Result<FullSnapshot, String> {
-    if mode != "proxy" && mode != "tun" {
-        return Err("Invalid connection mode".to_string());
+    let normalized = if mode.eq_ignore_ascii_case("tun") {
+        "tun".to_string()
+    } else {
+        "proxy".to_string()
+    };
+
+    if normalized == "tun" && !engine.paths.has_wintun() {
+        return Err("TUN Mode requires wintun.dll in runtime/core/. Run setup.ps1.".into());
     }
-    let _lock = state.mutation_lock.lock().await;
-    handle_set_mode_inner(&state, &mode).await
+
+    {
+        let mut p = engine.persisted.lock().await;
+        p.preferences.mode = normalized;
+    }
+    engine.persist_now().await;
+
+    let running_id = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state == "running" {
+            rt.status.running_id
+        } else {
+            None
+        }
+    };
+
+    if let Some(id) = running_id {
+        engine.connect_inner(id).await?;
+    }
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn app_set_core(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    core: String,
+) -> Result<FullSnapshot, String> {
+    let kind = CoreKind::from_str_loose(&core);
+    if engine.paths.resolve_core_binary(kind).is_none() {
+        return Err(format!(
+            "{} binary not found in runtime/core/. Run setup.ps1 -WithXray to install optional Xray.",
+            kind.as_str()
+        ));
+    }
+
+    {
+        let mut p = engine.persisted.lock().await;
+        p.preferences.core_kind = kind;
+    }
+    engine.persist_now().await;
+    engine.probe_core_environment().await;
+
+    let running_id = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state == "running" {
+            rt.status.running_id
+        } else {
+            None
+        }
+    };
+
+    if let Some(id) = running_id {
+        engine.connect_inner(id).await?;
+    }
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn app_update_leak_guard(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    block_ipv6: Option<bool>,
+    block_ads: Option<bool>,
+    strict_tls: Option<bool>,
+) -> Result<FullSnapshot, String> {
+    {
+        let mut p = engine.persisted.lock().await;
+        if let Some(v6) = block_ipv6 {
+            p.preferences.leak_guard.block_ipv6 = v6;
+        }
+        if let Some(ads) = block_ads {
+            p.preferences.leak_guard.block_ads_trackers = ads;
+        }
+        if let Some(st) = strict_tls {
+            p.preferences.strict_tls_default = st;
+        }
+    }
+    engine.persist_now().await;
+
+    let running_id = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state == "running" {
+            rt.status.running_id
+        } else {
+            None
+        }
+    };
+
+    if let Some(id) = running_id {
+        engine.connect_inner(id).await?;
+    }
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub async fn app_import(
-    state: State<'_, Arc<AppEngineState>>,
-    text: Value,
-    group_id: Option<Value>,
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    text: String,
+    group_id: Option<i64>,
     smart_filter: Option<bool>,
     strict_tls: Option<bool>,
-) -> Result<ImportResponse, String> {
-    let text_str = text
-        .as_str()
-        .ok_or_else(|| "Import payload must be text".to_string())?;
-    let _lock = state.mutation_lock.lock().await;
-    handle_import_inner(
-        &state,
-        text_str,
-        group_id.as_ref(),
-        smart_filter.unwrap_or(true),
-        strict_tls.unwrap_or(false),
+) -> Result<FullSnapshot, String> {
+    let use_smart = smart_filter.unwrap_or(true);
+    let use_strict = strict_tls.unwrap_or(false);
+
+    let (target_group_id, start_id) = {
+        let mut p = engine.persisted.lock().await;
+        let gid = if let Some(g) = group_id.filter(|id| *id > 0) {
+            if p.groups.iter().any(|grp| grp.id == g) {
+                g
+            } else {
+                1
+            }
+        } else {
+            let trimmed = text.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                let new_gid = p.next_group_id;
+                p.next_group_id += 1;
+                let host_label = url::Url::parse(trimmed)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "Subscription".into());
+                p.groups.push(ServerGroup {
+                    id: new_gid,
+                    name: host_label,
+                    url: trimmed.to_string(),
+                    updated_at: Utc::now().timestamp_millis(),
+                    is_builtin: false,
+                    source_id: None,
+                    smart_filtered: use_smart,
+                    strict_tls: use_strict,
+                });
+                new_gid
+            } else {
+                1
+            }
+        };
+        (gid, p.next_profile_id)
+    };
+
+    let app_prog = app.clone();
+    let result = import_text_or_url(
+        &text,
+        target_group_id,
+        start_id,
+        use_smart,
+        use_strict,
+        move |evt| {
+            let _ = app_prog.emit("app:latency-progress", &evt);
+        },
     )
-    .await
+    .await?;
+
+    {
+        let mut p = engine.persisted.lock().await;
+        let existing_keys: HashSet<String> = p
+            .profiles
+            .iter()
+            .map(|n| format!("{}|{}:{}", n.protocol, n.address, n.port))
+            .collect();
+
+        let mut added = 0i64;
+        for mut prof in result.profiles {
+            let key = format!("{}|{}:{}", prof.protocol, prof.address, prof.port);
+            if existing_keys.contains(&key) {
+                continue;
+            }
+            prof.id = p.next_profile_id;
+            p.next_profile_id += 1;
+            p.profiles.push(prof);
+            added += 1;
+        }
+        if let Some(grp) = p.groups.iter_mut().find(|g| g.id == target_group_id) {
+            grp.updated_at = Utc::now().timestamp_millis();
+            if let Some(u) = &result.source_url {
+                grp.url = u.clone();
+            }
+        }
+        if p.selected_profile_id.is_none() {
+            p.selected_profile_id = p.profiles.first().map(|n| n.id);
+        }
+        push_log(
+            &engine.logs,
+            format!(
+                "Import completed: {added} new profiles from {} raw ({})",
+                result.raw_count, result.summary
+            ),
+        );
+    }
+
+    engine.persist_now().await;
+    let snap = engine.build_snapshot(Some(result.summary)).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub async fn app_read_clipboard(app: AppHandle) -> Result<String, String> {
     app.clipboard()
         .read_text()
-        .map_err(|e| format!("Failed to read clipboard: {e}"))
+        .map_err(|e| format!("Failed reading clipboard: {e}"))
 }
 
 #[tauri::command]
 pub async fn app_add_builtin(
-    state: State<'_, Arc<AppEngineState>>,
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
     source_id: String,
     smart_filter: Option<bool>,
     strict_tls: Option<bool>,
-) -> Result<ImportResponse, String> {
-    if source_id.is_empty() || source_id.len() > 64 {
-        return Err("Invalid built-in source ID".to_string());
-    }
-    let _lock = state.mutation_lock.lock().await;
-    handle_add_builtin_inner(
-        &state,
-        &source_id,
-        smart_filter.unwrap_or(true),
-        strict_tls.unwrap_or(false),
+) -> Result<FullSnapshot, String> {
+    let sources = builtin_sources();
+    let src = sources
+        .into_iter()
+        .find(|s| s.id == source_id)
+        .ok_or_else(|| format!("Unknown server pool: {source_id}"))?;
+
+    let use_smart = smart_filter.unwrap_or(true);
+    let use_strict = strict_tls.unwrap_or(false);
+
+    let (existing_gid, provisional_gid, start_id) = {
+        let p = engine.persisted.lock().await;
+        let existing = p
+            .groups
+            .iter()
+            .find(|g| g.source_id.as_deref() == Some(src.id.as_str()) || g.url == src.url)
+            .map(|g| g.id);
+        let provisional = existing.unwrap_or(p.next_group_id);
+        (existing, provisional, p.next_profile_id)
+    };
+
+    let app_prog = app.clone();
+    let result = import_text_or_url(
+        &src.url,
+        provisional_gid,
+        start_id,
+        use_smart,
+        use_strict,
+        move |evt| {
+            let _ = app_prog.emit("app:latency-progress", &evt);
+        },
     )
-    .await
+    .await?;
+
+    {
+        let mut p = engine.persisted.lock().await;
+        let gid = if let Some(id) = existing_gid {
+            id
+        } else {
+            let new_id = p.next_group_id;
+            p.next_group_id += 1;
+            p.groups.push(ServerGroup {
+                id: new_id,
+                name: src.name.clone(),
+                url: src.url.clone(),
+                updated_at: Utc::now().timestamp_millis(),
+                is_builtin: true,
+                source_id: Some(src.id.clone()),
+                smart_filtered: use_smart,
+                strict_tls: use_strict,
+            });
+            new_id
+        };
+
+        let running_id = {
+            let rt = engine.runtime.lock().await;
+            rt.status.running_id
+        };
+        p.profiles
+            .retain(|n| n.group_id != gid || Some(n.id) == running_id);
+
+        for mut prof in result.profiles {
+            prof.id = p.next_profile_id;
+            prof.group_id = gid;
+            p.next_profile_id += 1;
+            p.profiles.push(prof);
+        }
+        if let Some(grp) = p.groups.iter_mut().find(|g| g.id == gid) {
+            grp.updated_at = Utc::now().timestamp_millis();
+            grp.smart_filtered = use_smart;
+            grp.strict_tls = use_strict;
+        }
+        if p.selected_profile_id.is_none() {
+            p.selected_profile_id = p.profiles.first().map(|n| n.id);
+        }
+    }
+
+    engine.persist_now().await;
+    let summary = format!("{}: {}", src.name, result.summary);
+    let snap = engine.build_snapshot(Some(summary)).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub async fn app_test_latency(
-    state: State<'_, Arc<AppEngineState>>,
-    group_id: Option<Value>,
-    profile_ids: Option<Value>,
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    group_id: Option<i64>,
+    profile_ids: Option<Vec<i64>>,
 ) -> Result<FullSnapshot, String> {
-    let payload = if group_id.is_none() && profile_ids.is_none() {
-        None
-    } else {
-        Some(serde_json::json!({
-            "groupId": group_id,
-            "profileIds": profile_ids
-        }))
+    let singbox_bin = engine
+        .paths
+        .resolve_core_binary(CoreKind::SingBox)
+        .ok_or_else(|| "sing-box.exe not found in runtime/core/. Run setup.ps1.".to_string())?;
+
+    let targets: Vec<ServerProfile> = {
+        let p = engine.persisted.lock().await;
+        if let Some(ids) = profile_ids.filter(|v| !v.is_empty()) {
+            let id_set: HashSet<i64> = ids.into_iter().collect();
+            p.profiles
+                .iter()
+                .filter(|n| id_set.contains(&n.id))
+                .cloned()
+                .collect()
+        } else if let Some(gid) = group_id {
+            p.profiles
+                .iter()
+                .filter(|n| n.group_id == gid)
+                .cloned()
+                .collect()
+        } else {
+            p.profiles.clone()
+        }
     };
-    let (gid, pids) = parse_scan_payload(payload)?;
-    run_latency_test_inner(&state, gid, pids).await
+
+    if targets.is_empty() {
+        return Err("No servers selected for latency probe".into());
+    }
+
+    let cancel = CancellationToken::new();
+    {
+        let mut slot = engine.scan_cancel.lock().await;
+        if let Some(prev) = slot.take() {
+            prev.cancel();
+        }
+        *slot = Some(cancel.clone());
+    }
+
+    let app_prog = app.clone();
+    let res = run_latency_scan(
+        &singbox_bin,
+        &engine.paths,
+        targets,
+        cancel,
+        Arc::clone(&engine.logs),
+        move |evt| {
+            let _ = app_prog.emit("app:latency-progress", &evt);
+        },
+    )
+    .await;
+
+    {
+        let mut slot = engine.scan_cancel.lock().await;
+        *slot = None;
+    }
+
+    let scan = res?;
+
+    {
+        let mut p = engine.persisted.lock().await;
+        for node in &mut p.profiles {
+            if let Some(&ms) = scan.results.get(&node.id) {
+                node.latency = Some(ms);
+            }
+        }
+    }
+    engine.persist_now().await;
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub async fn app_test_speed_ip(
-    state: State<'_, Arc<AppEngineState>>,
-    group_id: Option<Value>,
-    profile_ids: Option<Value>,
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    group_id: Option<i64>,
+    profile_ids: Option<Vec<i64>>,
 ) -> Result<FullSnapshot, String> {
-    let payload = if group_id.is_none() && profile_ids.is_none() {
-        None
-    } else {
-        Some(serde_json::json!({
-            "groupId": group_id,
-            "profileIds": profile_ids
-        }))
+    let singbox_bin = engine
+        .paths
+        .resolve_core_binary(CoreKind::SingBox)
+        .ok_or_else(|| "sing-box.exe not found in runtime/core/. Run setup.ps1.".to_string())?;
+
+    let targets: Vec<ServerProfile> = {
+        let p = engine.persisted.lock().await;
+        if let Some(ids) = profile_ids.filter(|v| !v.is_empty()) {
+            let id_set: HashSet<i64> = ids.into_iter().take(24).collect();
+            p.profiles
+                .iter()
+                .filter(|n| id_set.contains(&n.id))
+                .cloned()
+                .collect()
+        } else {
+            let mut pool: Vec<ServerProfile> = p
+                .profiles
+                .iter()
+                .filter(|n| group_id.map(|g| n.group_id == g).unwrap_or(true))
+                .cloned()
+                .collect();
+            pool.sort_by_key(|n| match n.latency {
+                Some(ms) if ms > 0 => ms,
+                _ => 90_000,
+            });
+            pool.truncate(12);
+            pool
+        }
     };
-    let (gid, pids) = parse_scan_payload(payload)?;
-    run_speed_and_ip_test_inner(&state, gid, pids).await
+
+    if targets.is_empty() {
+        return Err("No servers available for Speed & Exit IP scan".into());
+    }
+
+    let cancel = CancellationToken::new();
+    {
+        let mut slot = engine.scan_cancel.lock().await;
+        if let Some(prev) = slot.take() {
+            prev.cancel();
+        }
+        *slot = Some(cancel.clone());
+    }
+
+    let app_prog = app.clone();
+    let res = run_speed_ip_scan(
+        &singbox_bin,
+        &engine.paths,
+        targets,
+        cancel,
+        Arc::clone(&engine.logs),
+        move |evt| {
+            let _ = app_prog.emit("app:latency-progress", &evt);
+        },
+    )
+    .await;
+
+    {
+        let mut slot = engine.scan_cancel.lock().await;
+        *slot = None;
+    }
+
+    let (outcomes, _cancelled) = res?;
+
+    {
+        let mut p = engine.persisted.lock().await;
+        for item in outcomes {
+            if let Some(node) = p.profiles.iter_mut().find(|n| n.id == item.profile_id) {
+                node.ip_out = item.exit_ip;
+                if !item.country.is_empty() && item.country != "WW" {
+                    node.country = item.country;
+                    node.country_verified = true;
+                }
+                if !item.asn.is_empty() {
+                    node.asn = item.asn;
+                }
+                if item.download_bps > 0 {
+                    node.download_bps = item.download_bps;
+                }
+            }
+        }
+    }
+    engine.persist_now().await;
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-pub async fn app_cancel_latency(state: State<'_, Arc<AppEngineState>>) -> Result<bool, String> {
-    cancel_active_latency_scan(&state, false).await;
-    Ok(true)
+pub async fn app_cancel_latency(engine: State<'_, Arc<SharedEngine>>) -> Result<bool, String> {
+    let mut slot = engine.scan_cancel.lock().await;
+    if let Some(tok) = slot.take() {
+        tok.cancel();
+        push_log(&engine.logs, "Active scan cancelled by user");
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[tauri::command]
 pub async fn app_check_ai(
-    state: State<'_, Arc<AppEngineState>>,
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
     with_speed: Option<bool>,
-) -> Result<AiCheckResult, String> {
-    check_ai_and_ip_internal(&state, with_speed.unwrap_or(false)).await
+) -> Result<AiCheckReport, String> {
+    let (proxy_url, running_id) = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state != "running" {
+            return Err("Connect to a server first to check AI & speed".into());
+        }
+        (format!("http://{}", rt.proxy_endpoint), rt.status.running_id)
+    };
+
+    let report = run_ai_trust_radar(&proxy_url, running_id, with_speed.unwrap_or(false)).await?;
+
+    if let Some(rid) = running_id {
+        let mut p = engine.persisted.lock().await;
+        if let Some(node) = p.profiles.iter_mut().find(|n| n.id == rid) {
+            if !report.exit_ip.is_empty() {
+                node.ip_out = report.exit_ip.clone();
+            }
+            if !report.country.is_empty() && report.country != "WW" {
+                node.country = report.country.clone();
+                node.country_verified = true;
+            }
+            if !report.asn.is_empty() {
+                node.asn = report.asn.clone();
+            }
+            node.ai_status = report.ai_status;
+            node.ai_trust_score = Some(report.trust_score);
+            node.ai_checked_at = Some(report.checked_at);
+            node.quarantined = report.quarantined;
+            if let Some(mbps) = report.download_mbps {
+                node.download_bps = (mbps * 1_000_000.0) as u64;
+            }
+        }
+    }
+
+    engine.persist_now().await;
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+
+    Ok(report)
 }
 
 #[tauri::command]
 pub async fn app_measure_speed(
-    state: State<'_, Arc<AppEngineState>>,
-) -> Result<MeasureSpeedResult, String> {
-    measure_tunnel_speed_internal(&state, None).await
+    engine: State<'_, Arc<SharedEngine>>,
+) -> Result<SpeedMeasureResult, String> {
+    let ep = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state != "running" {
+            return Err("Connect to a server first to measure tunnel speed".into());
+        }
+        rt.proxy_endpoint.clone()
+    };
+    measure_tunnel_speed(&format!("http://{ep}"), 4_000_000).await
 }
 
 #[tauri::command]
 pub async fn app_delete_profiles(
-    state: State<'_, Arc<AppEngineState>>,
-    ids: Value,
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    ids: Vec<i64>,
 ) -> Result<FullSnapshot, String> {
-    let arr = ids
-        .as_array()
-        .ok_or_else(|| "Invalid profiles list".to_string())?;
-    if arr.is_empty() {
-        return Ok(state.get_full_snapshot());
+    let del_set: HashSet<i64> = ids.into_iter().collect();
+    if del_set.is_empty() {
+        return Ok(engine.build_snapshot(None).await);
     }
-    let mut valid_ids = Vec::with_capacity(arr.len());
-    for item in arr {
-        valid_ids.push(parse_positive_id(item, "profile ID")?);
+
+    let need_disconnect = {
+        let rt = engine.runtime.lock().await;
+        rt.status
+            .running_id
+            .map(|id| del_set.contains(&id))
+            .unwrap_or(false)
+    };
+    if need_disconnect {
+        engine.disconnect_inner().await?;
     }
-    let _lock = state.mutation_lock.lock().await;
-    cancel_active_latency_scan(&state, true).await;
-    delete_profiles_chunked(&state, &valid_ids).await?;
-    Ok(refresh_snapshot_inner(&state, None).await)
+
+    {
+        let mut p = engine.persisted.lock().await;
+        p.profiles.retain(|n| !del_set.contains(&n.id));
+        if let Some(sel) = p.selected_profile_id {
+            if del_set.contains(&sel) {
+                p.selected_profile_id = p.profiles.first().map(|n| n.id);
+            }
+        }
+    }
+    engine.persist_now().await;
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub async fn app_delete_group(
-    state: State<'_, Arc<AppEngineState>>,
-    group_id: Option<Value>,
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    group_id: Option<i64>,
 ) -> Result<FullSnapshot, String> {
-    let gid = parse_group_id(group_id.as_ref(), false)?
-        .ok_or_else(|| "Invalid group ID".to_string())?;
-    let _lock = state.mutation_lock.lock().await;
-    cancel_active_latency_scan(&state, true).await;
-
-    let need_disc = {
-        let r = state.runtime.lock().unwrap();
-        let run_id = r.cached_status.running_id.unwrap_or(0);
-        is_connected_state(&r.cached_status.state)
-            && r.cached_profiles
-                .iter()
-                .any(|p| p.id == run_id && p.group_id == gid)
-    };
-    if need_disc {
-        handle_disconnect_inner(&state).await?;
+    let gid = group_id.ok_or_else(|| "Missing groupId".to_string())?;
+    if gid == 1 {
+        return Err("Cannot delete the default Personal group".into());
     }
 
-    if gid > 0 {
-        let paths = state.get_paths();
-        let _ = update_ui_state(&paths, Some(&state.logs), |st| {
-            st.smart_subs.remove(&gid.to_string());
-        });
-        let gid_s = gid.to_string();
-        if run_ctl(&state, &["group", "rm", &gid_s], "60s", 65_000, None)
-            .await
-            .is_ok()
-        {
-            return Ok(refresh_snapshot_inner(&state, None).await);
+    let need_disconnect = {
+        let p = engine.persisted.lock().await;
+        let rt = engine.runtime.lock().await;
+        rt.status
+            .running_id
+            .and_then(|rid| p.profiles.iter().find(|n| n.id == rid))
+            .map(|n| n.group_id == gid)
+            .unwrap_or(false)
+    };
+    if need_disconnect {
+        engine.disconnect_inner().await?;
+    }
+
+    {
+        let mut p = engine.persisted.lock().await;
+        p.profiles.retain(|n| n.group_id != gid);
+        p.groups.retain(|g| g.id != gid);
+        if let Some(sel) = p.selected_profile_id {
+            if !p.profiles.iter().any(|n| n.id == sel) {
+                p.selected_profile_id = p.profiles.first().map(|n| n.id);
+            }
         }
     }
+    engine.persist_now().await;
 
-    let ids: Vec<i64> = {
-        state
-            .runtime
-            .lock()
-            .unwrap()
-            .cached_profiles
-            .iter()
-            .filter(|p| p.group_id == gid)
-            .map(|p| p.id)
-            .collect()
-    };
-    if !ids.is_empty() {
-        delete_profiles_chunked(&state, &ids).await?;
-    }
-    Ok(refresh_snapshot_inner(&state, None).await)
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
-pub async fn app_get_logs(state: State<'_, Arc<AppEngineState>>) -> Result<String, String> {
-    Ok(get_logs_inner(&state).await)
+pub async fn app_get_logs(engine: State<'_, Arc<SharedEngine>>) -> Result<String, String> {
+    let guard = engine
+        .logs
+        .lock()
+        .map_err(|_| "Log buffer lock error".to_string())?;
+    let lines: Vec<String> = guard.iter().cloned().collect();
+    Ok(lines.join("\n"))
 }
 
 #[tauri::command]
 pub async fn app_restart_engine(
-    state: State<'_, Arc<AppEngineState>>,
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
 ) -> Result<FullSnapshot, String> {
-    let _lock = state.mutation_lock.lock().await;
-    if state
-        .engine_restarting
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Ok(state.get_full_snapshot());
+    let prev_running = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state == "running" {
+            rt.status.running_id
+        } else {
+            None
+        }
+    };
+
+    engine.disconnect_inner().await?;
+    engine.probe_core_environment().await;
+
+    if let Some(id) = prev_running {
+        engine.connect_inner(id).await?;
     }
-    stop_engine_gracefully(&state).await;
-    let arc_state = state.inner().clone();
-    start_engine(&arc_state).await;
-    state.engine_restarting.store(false, Ordering::SeqCst);
-    Ok(state.get_full_snapshot())
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn app_run_network_doctor(
+    engine: State<'_, Arc<SharedEngine>>,
+) -> Result<NetworkDoctorReport, String> {
+    let connected = {
+        let rt = engine.runtime.lock().await;
+        rt.status.state == "running"
+    };
+    push_log(&engine.logs, "Running Network Doctor diagnostics...");
+    let report = run_network_doctor(&engine.paths, connected).await;
+    push_log(
+        &engine.logs,
+        format!("Network Doctor complete: {}", report.isp_fingerprint),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn app_apply_doctor_profile(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    strict_tls: Option<bool>,
+    fix_proxy: Option<bool>,
+) -> Result<FullSnapshot, String> {
+    let connected = {
+        let rt = engine.runtime.lock().await;
+        rt.status.state == "running"
+    };
+
+    if fix_proxy.unwrap_or(true) && !connected {
+        let _ = disable_system_proxy(&engine.paths.proxy_backup_file);
+        push_log(
+            &engine.logs,
+            "Network Doctor cleared stuck Windows loopback System Proxy",
+        );
+    }
+
+    {
+        let mut p = engine.persisted.lock().await;
+        p.preferences.leak_guard.force_doh = true;
+        p.preferences.leak_guard.block_ipv6 = true;
+        p.preferences.leak_guard.block_ads_trackers = true;
+        if let Some(st) = strict_tls {
+            p.preferences.strict_tls_default = st;
+        }
+    }
+    engine.persist_now().await;
+
+    let running_id = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state == "running" {
+            rt.status.running_id
+        } else {
+            None
+        }
+    };
+    if let Some(id) = running_id {
+        engine.connect_inner(id).await?;
+    }
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
 }
