@@ -123,6 +123,10 @@ jobs:
 
             if (-not (Test-Path $throneExe)) { throw "Missing required binary: $throneExe" }
             if (-not (Test-Path $ctlExe)) { throw "Missing required binary: $ctlExe" }
+
+            Write-Host "Runtime files ready:"
+            Write-Host (" - " + $throneExe + " (" + [math]::Round((Get-Item $throneExe).Length / 1MB, 1) + " MB)")
+            Write-Host (" - " + $ctlExe + " (" + [math]::Round((Get-Item $ctlExe).Length / 1MB, 1) + " MB)")
           }
           finally {
             Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -143,11 +147,23 @@ jobs:
           npx tauri build --bundles nsis
           if ($LASTEXITCODE -ne 0) { throw "npx tauri build failed with exit code $LASTEXITCODE" }
 
-      - name: Upload Windows .exe installer and executable
+          $nsi = Get-ChildItem -Path "src-tauri\target\release\nsis" -Filter "installer.nsi" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $nsi) {
+            throw "Generated installer.nsi not found under src-tauri\target\release\nsis"
+          }
+          $nsiText = Get-Content -LiteralPath $nsi.FullName -Raw
+          if ($nsiText -notmatch "Throne\.exe") {
+            throw "NSIS installer script does not include Throne.exe! Check bundle.resources in src-tauri/tauri.conf.json."
+          }
+          if ($nsiText -notmatch "thronectl\.exe") {
+            throw "NSIS installer script does not include thronectl.exe! Check bundle.resources in src-tauri/tauri.conf.json."
+          }
+          Write-Host "Verified Throne.exe and thronectl.exe are bundled inside $($nsi.FullName)."
+
+      - name: Upload Windows NSIS installer (.exe)
         uses: actions/upload-artifact@v4
         with:
-          name: sutemi-windows-x64
+          name: sutemi-windows-x64-installer
           if-no-files-found: error
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/*.exe

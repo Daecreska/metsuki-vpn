@@ -1511,6 +1511,13 @@ pub async fn start_engine(state: &Arc<AppEngineState>) {
     cleanup_owned_orphan_engine(state).await;
 
     if !paths.throne_exe.exists() || !paths.thronectl_exe.exists() {
+        state.add_log(&format!(
+            "Runtime binaries missing: Throne.exe={} (exists={}), thronectl.exe={} (exists={})",
+            paths.throne_exe.display(),
+            paths.throne_exe.exists(),
+            paths.thronectl_exe.display(),
+            paths.thronectl_exe.exists()
+        ));
         {
             let mut r = state.runtime.lock().unwrap();
             r.engine_state = EngineState {

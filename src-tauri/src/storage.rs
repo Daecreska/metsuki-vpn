@@ -86,18 +86,106 @@ fn find_dev_project_root() -> Option<PathBuf> {
     None
 }
 
-fn first_existing(candidates: &[PathBuf]) -> PathBuf {
-    for p in candidates {
-        if p.exists() {
-            return p.clone();
+fn strip_unc_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r#"\\?\UNC\"#) {
+                return PathBuf::from(format!(r#"\\{rest}"#));
+            }
+            if let Some(rest) = s.strip_prefix(r#"\\?\"#) {
+                return PathBuf::from(rest);
+            }
         }
     }
-    candidates[0].clone()
+    path
+}
+
+fn find_file_recursive(dir: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.eq_ignore_ascii_case(target_name) {
+                        return Some(strip_unc_prefix(path));
+                    }
+                }
+            } else if ft.is_dir() && max_depth > 0 {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    let skip = name.eq_ignore_ascii_case("node_modules")
+                        || name.eq_ignore_ascii_case(".git")
+                        || name.eq_ignore_ascii_case("target")
+                        || name.eq_ignore_ascii_case("EBWebView");
+                    if !skip {
+                        subdirs.push(path);
+                    }
+                }
+            }
+        }
+    }
+    if max_depth > 0 {
+        for sub in subdirs {
+            if let Some(found) = find_file_recursive(&sub, target_name, max_depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn push_runtime_candidates(
+    base: &Path,
+    throne_candidates: &mut Vec<PathBuf>,
+    ctl_candidates: &mut Vec<PathBuf>,
+) {
+    throne_candidates.push(base.join("runtime").join("throne").join("Throne.exe"));
+    throne_candidates.push(base.join("_up_").join("runtime").join("throne").join("Throne.exe"));
+    throne_candidates.push(base.join("resources").join("runtime").join("throne").join("Throne.exe"));
+    throne_candidates.push(
+        base.join("resources")
+            .join("_up_")
+            .join("runtime")
+            .join("throne")
+            .join("Throne.exe"),
+    );
+    throne_candidates.push(base.join("throne").join("Throne.exe"));
+    throne_candidates.push(base.join("Throne.exe"));
+
+    ctl_candidates.push(base.join("runtime").join("bin").join("thronectl.exe"));
+    ctl_candidates.push(base.join("_up_").join("runtime").join("bin").join("thronectl.exe"));
+    ctl_candidates.push(base.join("resources").join("runtime").join("bin").join("thronectl.exe"));
+    ctl_candidates.push(
+        base.join("resources")
+            .join("_up_")
+            .join("runtime")
+            .join("bin")
+            .join("thronectl.exe"),
+    );
+    ctl_candidates.push(base.join("bin").join("thronectl.exe"));
+    ctl_candidates.push(base.join("thronectl.exe"));
+}
+
+fn resolve_binary(candidates: &[PathBuf], search_roots: &[PathBuf], target_name: &str) -> PathBuf {
+    for p in candidates {
+        if p.exists() {
+            return strip_unc_prefix(p.clone());
+        }
+    }
+    for root in search_roots {
+        if let Some(found) = find_file_recursive(root, target_name, 5) {
+            return found;
+        }
+    }
+    strip_unc_prefix(candidates[0].clone())
 }
 
 pub fn resolve_paths(app: Option<&AppHandle>) -> AppPaths {
     if cfg!(debug_assertions) {
         if let Some(root) = find_dev_project_root() {
+            let root = strip_unc_prefix(root);
             let data_dir = root.join("data").join("throne");
             return AppPaths {
                 throne_exe: root.join("runtime").join("throne").join("Throne.exe"),
@@ -111,27 +199,29 @@ pub fn resolve_paths(app: Option<&AppHandle>) -> AppPaths {
 
     let mut throne_candidates = Vec::new();
     let mut ctl_candidates = Vec::new();
+    let mut search_roots = Vec::new();
 
     if let Some(handle) = app {
-        if let Ok(res_dir) = handle.path().resource_dir() {
-            throne_candidates.push(res_dir.join("runtime").join("throne").join("Throne.exe"));
-            throne_candidates.push(res_dir.join("_up_").join("runtime").join("throne").join("Throne.exe"));
-            throne_candidates.push(res_dir.join("throne").join("Throne.exe"));
-
-            ctl_candidates.push(res_dir.join("runtime").join("bin").join("thronectl.exe"));
-            ctl_candidates.push(res_dir.join("_up_").join("runtime").join("bin").join("thronectl.exe"));
-            ctl_candidates.push(res_dir.join("bin").join("thronectl.exe"));
+        if let Ok(res_dir_raw) = handle.path().resource_dir() {
+            let res_dir = strip_unc_prefix(res_dir_raw);
+            push_runtime_candidates(&res_dir, &mut throne_candidates, &mut ctl_candidates);
+            search_roots.push(res_dir);
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe_raw) = std::env::current_exe() {
+        let exe = strip_unc_prefix(exe_raw);
         if let Some(exe_dir) = exe.parent() {
-            throne_candidates.push(exe_dir.join("runtime").join("throne").join("Throne.exe"));
-            ctl_candidates.push(exe_dir.join("runtime").join("bin").join("thronectl.exe"));
+            let exe_dir_buf = exe_dir.to_path_buf();
+            push_runtime_candidates(&exe_dir_buf, &mut throne_candidates, &mut ctl_candidates);
+            if !search_roots.iter().any(|r| r == &exe_dir_buf) {
+                search_roots.push(exe_dir_buf);
+            }
         }
     }
 
-    if let Some(root) = find_dev_project_root() {
+    if let Some(root_raw) = find_dev_project_root() {
+        let root = strip_unc_prefix(root_raw);
         throne_candidates.push(root.join("runtime").join("throne").join("Throne.exe"));
         ctl_candidates.push(root.join("runtime").join("bin").join("thronectl.exe"));
     }
@@ -143,15 +233,16 @@ pub fn resolve_paths(app: Option<&AppHandle>) -> AppPaths {
         ctl_candidates.push(PathBuf::from("runtime/bin/thronectl.exe"));
     }
 
-    let data_root = app
-        .and_then(|h| h.path().app_data_dir().ok())
-        .or_else(|| find_dev_project_root().map(|r| r.join("data")))
-        .unwrap_or_else(|| PathBuf::from("data"));
+    let data_root = strip_unc_prefix(
+        app.and_then(|h| h.path().app_data_dir().ok())
+            .or_else(|| find_dev_project_root().map(|r| r.join("data")))
+            .unwrap_or_else(|| PathBuf::from("data")),
+    );
 
     let data_dir = data_root.join("throne");
     AppPaths {
-        throne_exe: first_existing(&throne_candidates),
-        thronectl_exe: first_existing(&ctl_candidates),
+        throne_exe: resolve_binary(&throne_candidates, &search_roots, "Throne.exe"),
+        thronectl_exe: resolve_binary(&ctl_candidates, &search_roots, "thronectl.exe"),
         key_file: data_dir.join("config").join("api.key"),
         data_dir,
         state_file: data_root.join("ui-state.json"),

@@ -34,10 +34,10 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "resources": [
-      "../runtime/throne/",
-      "../runtime/bin/"
-    ],
+    "resources": {
+      "../runtime/throne/": "runtime/throne/",
+      "../runtime/bin/": "runtime/bin/"
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"
