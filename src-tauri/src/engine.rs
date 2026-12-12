@@ -26,7 +26,7 @@ mod win_job {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::path::Path;
-    use std::ptr::null_mut;
+    use std::ptr::null;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -58,7 +58,7 @@ mod win_job {
 
     pub fn attach_kill_on_close_job(process_raw_handle: *mut c_void) -> Option<JobHandle> {
         unsafe {
-            let job = CreateJobObjectW(null_mut(), null_mut());
+            let job = CreateJobObjectW(null(), null());
             if job.is_null() || job == INVALID_HANDLE_VALUE {
                 return None;
             }

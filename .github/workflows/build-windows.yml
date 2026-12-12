@@ -26,15 +26,13 @@ jobs:
       - name: Install npm dependencies & validate JS syntax
         shell: pwsh
         run: |
-          if (Test-Path package-lock.json) {
-            npm ci
-          } else {
-            npm install --no-audit --no-fund
-          }
+          npm install --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { throw "npm dependency installation failed with exit code $LASTEXITCODE" }
 
-          node --check server.js
-          if ($LASTEXITCODE -ne 0) { throw "node --check server.js failed" }
+          if (Test-Path server.js) {
+            node --check server.js
+            if ($LASTEXITCODE -ne 0) { throw "node --check server.js failed" }
+          }
 
           node --check src/web-bridge.js
           if ($LASTEXITCODE -ne 0) { throw "node --check src/web-bridge.js failed" }

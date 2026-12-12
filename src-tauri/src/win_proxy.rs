@@ -41,7 +41,7 @@ pub fn assert_valid_endpoint(endpoint: &str) -> Result<(), String> {
 #[cfg(windows)]
 mod win_impl {
     use super::*;
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
     use windows_sys::Win32::Networking::WinInet::{
         InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
     };
@@ -55,8 +55,8 @@ mod win_impl {
 
     fn wininet_refresh() {
         unsafe {
-            InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null_mut(), 0);
-            InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null_mut(), 0);
+            InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null(), 0);
+            InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null(), 0);
         }
     }
 
@@ -75,7 +75,7 @@ mod win_impl {
             r#"reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyOverride /f >nul 2>&1"#
         );
         if let Ok((key, _)) = hkcu.create_subkey_with_flags(REG_RUNONCE_SUBKEY, KEY_WRITE) {
-            let _ = key.set_value(RUNONCE_VALUE_NAME, cmd);
+            let _ = key.set_value(RUNONCE_VALUE_NAME, &cmd);
         }
     }
 
@@ -125,14 +125,14 @@ mod win_impl {
             .map_err(|e| format!("ProxyEnable restore failed: {e}"))?;
 
         if let Some(server) = backup.and_then(|b| b.proxy_server.as_deref()).filter(|s| !s.is_empty()) {
-            key.set_value("ProxyServer", server)
+            key.set_value("ProxyServer", &server)
                 .map_err(|e| format!("ProxyServer restore failed: {e}"))?;
         } else {
             let _ = key.delete_value("ProxyServer");
         }
 
         if let Some(ov) = backup.and_then(|b| b.proxy_override.as_deref()).filter(|s| !s.is_empty()) {
-            key.set_value("ProxyOverride", ov)
+            key.set_value("ProxyOverride", &ov)
                 .map_err(|e| format!("ProxyOverride restore failed: {e}"))?;
         } else {
             let _ = key.delete_value("ProxyOverride");
@@ -200,9 +200,9 @@ mod win_impl {
                 .map_err(|e| format!("Failed to open Internet Settings registry key: {e}"))?;
             key.set_value("ProxyEnable", &1u32)
                 .map_err(|e| format!("Failed to set ProxyEnable: {e}"))?;
-            key.set_value("ProxyServer", endpoint)
+            key.set_value("ProxyServer", &endpoint)
                 .map_err(|e| format!("Failed to set ProxyServer: {e}"))?;
-            key.set_value("ProxyOverride", PROXY_OVERRIDE_VALUE)
+            key.set_value("ProxyOverride", &PROXY_OVERRIDE_VALUE)
                 .map_err(|e| format!("Failed to set ProxyOverride: {e}"))?;
 
             let verify_enable: u32 = key.get_value("ProxyEnable").unwrap_or(0);

@@ -33,7 +33,7 @@ static GLOBAL_ENGINE_STATE: OnceLock<Arc<AppEngineState>> = OnceLock::new();
 #[cfg(windows)]
 mod win_shutdown {
     use super::GLOBAL_ENGINE_STATE;
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Console::{
         SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
@@ -99,7 +99,7 @@ mod win_shutdown {
             .name("sutemi-shutdown-guard".to_string())
             .spawn(|| unsafe {
                 let class_name: Vec<u16> = "SutemiShutdownGuardWnd\0".encode_utf16().collect();
-                let h_instance = GetModuleHandleW(null_mut());
+                let h_instance = GetModuleHandleW(null());
                 let wc = WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     style: 0,
@@ -110,7 +110,7 @@ mod win_shutdown {
                     hIcon: null_mut(),
                     hCursor: null_mut(),
                     hbrBackground: null_mut(),
-                    lpszMenuName: null_mut(),
+                    lpszMenuName: null(),
                     lpszClassName: class_name.as_ptr(),
                     hIconSm: null_mut(),
                 };
@@ -129,7 +129,7 @@ mod win_shutdown {
                     null_mut(),
                     null_mut(),
                     h_instance,
-                    null_mut(),
+                    null(),
                 );
                 if hwnd.is_null() {
                     return;
