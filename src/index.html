@@ -199,9 +199,9 @@
       <div class="builtin-head builtin-head-row">
         <span>Optional public server pools (personal subscriptions recommended):</span>
         <div class="builtin-head-controls">
-          <label class="smart-toggle" title="Pre-filter lists in parallel: immediately drops offline nodes and anything above 150 ms, keeping fastest relays">
+          <label class="smart-toggle" title="Two-stage sing-box verification: keeps fast ≤150 ms nodes first and automatically falls back to best 151–260 ms nodes if fewer than 15 fast nodes exist">
             <input type="checkbox" id="smartFilterToggle" class="row-check" checked>
-            <span>Fast Filter (Ping &le; 150 ms)</span>
+            <span>Fast Filter (Smart &le; 150ms)</span>
           </label>
           <label class="smart-toggle" title="Reject nodes with insecure=1 self-signed certificates during import">
             <input type="checkbox" id="strictTlsToggle" class="row-check">

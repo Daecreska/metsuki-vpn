@@ -242,6 +242,17 @@ function applyCountryBadge(node, code, verified = false) {
   }
 }
 
+function syncNameCountryPrefix(name, newCc) {
+  const cc = String(newCc || '').trim().toUpperCase();
+  if (!cc || cc === 'WW' || !/^[A-Z]{2}$/.test(cc)) return String(name || '');
+  const trimmed = String(name || '').trim();
+  if (/^\[[A-Za-z]{2}\]/.test(trimmed)) {
+    const rest = trimmed.slice(4).trimStart();
+    return rest ? `[${cc}] ${rest}` : `[${cc}]`;
+  }
+  return trimmed ? `[${cc}] ${trimmed}` : `[${cc}]`;
+}
+
 function renderRateTo(node, bps) {
   const val = Number(bps) || 0;
   if (val >= 1024 * 1024) {
@@ -440,9 +451,10 @@ function renderMain() {
   const pill = el('enginePill');
   pill.className = 'engine-pill';
   const coreLabel = engine.coreKind || 'sing-box';
+  const isPreview = !window.sutemiUI.isDesktop || Boolean(engine.isPreview);
   if (engine.phase === 'ready') {
     pill.classList.add('ready');
-    el('engineText').textContent = `${coreLabel} ready`;
+    el('engineText').textContent = isPreview ? 'Preview Mode (Demo)' : `${coreLabel} ready`;
   } else if (engine.phase === 'error') {
     pill.classList.add('error');
     el('engineText').textContent = 'Core missing';
@@ -688,8 +700,8 @@ function applyPingToElement(pingEl, latencyValue) {
   clearChildren(pingEl);
   if (latencyValue && latencyValue > 0) {
     pingEl.textContent = `${latencyValue} ms`;
-    if (latencyValue <= 100) pingEl.classList.add('good');
-    else if (latencyValue <= 150) pingEl.classList.add('mid');
+    if (latencyValue <= 150) pingEl.classList.add('good');
+    else if (latencyValue <= 260) pingEl.classList.add('mid');
     else pingEl.classList.add('bad');
   } else if (latencyValue !== null && latencyValue !== undefined && latencyValue < 0) {
     pingEl.textContent = 'Timeout';
@@ -1619,6 +1631,7 @@ el('checkAiBtn').addEventListener('click', async () => {
           if (report.country && report.country !== 'WW') {
             target.country = report.country;
             target.countryVerified = true;
+            target.name = syncNameCountryPrefix(target.name, report.country);
           }
           if (report.exitIp) target.ipOut = report.exitIp;
           if (report.asn) target.asn = report.asn;
@@ -1722,7 +1735,7 @@ if (smartToggleEl) {
     const enabled = Boolean(e.target.checked);
     runAction(async () => {
       applyStateSnapshot(await window.sutemiUI.updateLeakGuard({ smartFilter: enabled }));
-      showToast(enabled ? 'Fast Filter (Ping ≤ 150 ms) enabled' : 'Fast Filter (≤ 150 ms) disabled');
+      showToast(enabled ? 'Fast Filter (Smart ≤ 150ms) enabled' : 'Fast Filter (Smart ≤ 150ms) disabled');
     });
   });
 }

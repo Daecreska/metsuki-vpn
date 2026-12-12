@@ -1,16 +1,24 @@
+use crate::core_manager::push_log;
+use crate::network_probe::verify_candidates_via_singbox;
 use crate::parser::{
     into_server_profile, is_blocked_host, is_blocked_ip, parse_subscription_payload,
-    smart_filter_nodes, MAX_FAST_PING_MS,
+    pre_filter_tcp_candidates, ADAPTIVE_FALLBACK_MAX_MS, ADAPTIVE_MIN_FAST_COUNT, FINAL_MAX_KEEP,
+    MAX_FAST_PING_MS, STAGE2_VERIFY_CAP, UNFILTERED_MAX_MS,
 };
+use crate::state::SutemiPaths;
 use crate::types::{LatencyProgressEvent, ServerProfile};
 use reqwest::redirect::Policy;
 use reqwest::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+const FETCH_TIMEOUT_SECS: u64 = 4;
 
 async fn validate_public_url(raw: &str) -> Result<Url, String> {
     let url = Url::parse(raw).map_err(|e| format!("Invalid subscription URL: {e}"))?;
@@ -27,7 +35,7 @@ async fn validate_public_url(raw: &str) -> Result<Url, String> {
 
     let port = url.port_or_known_default().unwrap_or(443);
     let addrs = tokio::time::timeout(
-        Duration::from_secs(6),
+        Duration::from_secs(3),
         tokio::net::lookup_host((host, port)),
     )
     .await
@@ -54,7 +62,8 @@ async fn validate_public_url(raw: &str) -> Result<Url, String> {
 pub async fn fetch_subscription_text(raw_url: &str) -> Result<String, String> {
     let client = Client::builder()
         .redirect(Policy::none())
-        .timeout(Duration::from_secs(18))
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
         .user_agent("Sutemi/2.0 (sing-box; Tauri)")
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
@@ -94,9 +103,9 @@ pub async fn fetch_subscription_text(raw_url: &str) -> Result<String, String> {
             }
         }
 
-        let bytes = resp
-            .bytes()
+        let bytes = tokio::time::timeout(Duration::from_secs(FETCH_TIMEOUT_SECS), resp.bytes())
             .await
+            .map_err(|_| "Timed out reading subscription body".to_string())?
             .map_err(|e| format!("Failed reading subscription body: {e}"))?;
         if bytes.len() > MAX_SUBSCRIPTION_BYTES {
             return Err("Subscription payload exceeds 8 MiB safety limit".into());
@@ -108,14 +117,24 @@ pub async fn fetch_subscription_text(raw_url: &str) -> Result<String, String> {
     Err("Too many HTTP redirects while downloading subscription".into())
 }
 
-pub async fn fetch_subscription_with_fallbacks(urls: &[String]) -> Result<(String, String), String> {
+pub async fn fetch_subscription_with_fallbacks(
+    urls: &[String],
+    cancel: &CancellationToken,
+) -> Result<(String, String), String> {
     let mut last_err = "No pool URLs configured".to_string();
     for raw in urls {
+        if cancel.is_cancelled() {
+            return Err("Download cancelled by user".into());
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        match fetch_subscription_text(trimmed).await {
+        let res = tokio::select! {
+            _ = cancel.cancelled() => return Err("Download cancelled by user".into()),
+            r = fetch_subscription_text(trimmed) => r,
+        };
+        match res {
             Ok(text) if !text.trim().is_empty() => {
                 return Ok((text, trimmed.to_string()));
             }
@@ -137,8 +156,13 @@ pub struct ImportOutput {
     pub summary: String,
 }
 
-fn emit_import_progress<F>(on_progress: &mut F, scanning: bool, done: usize, online: usize, label: String)
-where
+fn emit_import_progress<F>(
+    on_progress: &mut F,
+    scanning: bool,
+    done: usize,
+    online: usize,
+    label: String,
+) where
     F: FnMut(LatencyProgressEvent),
 {
     on_progress(LatencyProgressEvent {
@@ -156,6 +180,7 @@ where
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_import_payload<F>(
     payload: &str,
     source_url: Option<String>,
@@ -163,17 +188,26 @@ async fn process_import_payload<F>(
     start_id: i64,
     fast_filter: bool,
     strict_tls: bool,
+    singbox_bin: Option<&Path>,
+    paths: &SutemiPaths,
+    cancel: &CancellationToken,
+    logs: Arc<Mutex<VecDeque<String>>>,
     mut on_progress: F,
 ) -> Result<ImportOutput, String>
 where
     F: FnMut(LatencyProgressEvent),
 {
+    let bin = singbox_bin.ok_or_else(|| {
+        emit_import_progress(&mut on_progress, false, 100, 0, String::new());
+        "sing-box.exe is required for Stage 2 proxy verification. Run setup.ps1.".to_string()
+    })?;
+
     emit_import_progress(
         &mut on_progress,
         true,
-        45,
+        25,
         0,
-        "Parsing protocols & cleaning names...".into(),
+        "Parsing protocols & removing decoys...".into(),
     );
 
     let parsed = parse_subscription_payload(payload);
@@ -185,48 +219,161 @@ where
         );
     }
 
-    if fast_filter {
-        emit_import_progress(
-            &mut on_progress,
-            true,
-            70,
-            0,
-            format!(
-                "Fast Filter (≤ {} ms): probing {} candidates...",
-                MAX_FAST_PING_MS,
-                parsed.len()
-            ),
-        );
+    emit_import_progress(
+        &mut on_progress,
+        true,
+        38,
+        0,
+        format!(
+            "Stage 1: TCP pre-filter (450 ms) & /24 dedup on {} nodes...",
+            parsed.len()
+        ),
+    );
+
+    let (stage1, raw_count) =
+        pre_filter_tcp_candidates(parsed, strict_tls, STAGE2_VERIFY_CAP, cancel).await;
+
+    if cancel.is_cancelled() {
+        emit_import_progress(&mut on_progress, false, 100, 0, String::new());
+        return Err("Import cancelled by user".into());
     }
 
-    let (filtered, raw_count) = smart_filter_nodes(parsed, fast_filter, strict_tls).await;
-
-    if fast_filter && raw_count > 0 && filtered.is_empty() {
+    if stage1.is_empty() {
         emit_import_progress(&mut on_progress, false, 100, 0, String::new());
         return Err(format!(
-            "No servers responded with ping ≤ {MAX_FAST_PING_MS} ms (checked {raw_count} nodes). Uncheck 'Fast Filter (Ping ≤ 150 ms)' in Server Pools to import without the 150 ms cap."
+            "0 servers responded to Stage 1 TCP pre-filter (450 ms) out of {raw_count} nodes."
         ));
     }
 
-    let mut profiles = Vec::with_capacity(filtered.len());
-    let mut next_id = start_id;
-    for (node, tcp_ms) in filtered {
-        profiles.push(into_server_profile(next_id, group_id, node, tcp_ms));
-        next_id += 1;
+    let mut provisional = Vec::with_capacity(stage1.len());
+    for (idx, (node, _tcp_ms)) in stage1.into_iter().enumerate() {
+        provisional.push(into_server_profile(
+            start_id + idx as i64,
+            group_id,
+            node,
+            None,
+        ));
     }
 
-    emit_import_progress(&mut on_progress, false, 100, profiles.len(), String::new());
-
-    let summary = if fast_filter {
+    emit_import_progress(
+        &mut on_progress,
+        true,
+        50,
+        0,
         format!(
-            "Imported {} fast server(s) (≤ {} ms) from {} raw nodes",
-            profiles.len(),
-            MAX_FAST_PING_MS,
-            raw_count
-        )
+            "Stage 2: sing-box warm verification ({} candidates)...",
+            provisional.len()
+        ),
+    );
+
+    let (verified_map, cancelled) = verify_candidates_via_singbox(
+        bin,
+        paths,
+        &provisional,
+        cancel,
+        &logs,
+        |done, total, online| {
+            let pct = 50 + ((done * 46) / total.max(1));
+            emit_import_progress(
+                &mut on_progress,
+                true,
+                pct.min(96),
+                online,
+                format!("Stage 2 sing-box check: {done}/{total} ({online} live)"),
+            );
+        },
+    )
+    .await?;
+
+    if cancelled || cancel.is_cancelled() {
+        emit_import_progress(&mut on_progress, false, 100, 0, String::new());
+        return Err("Import cancelled by user".into());
+    }
+
+    let mut live_verified: Vec<ServerProfile> = provisional
+        .into_iter()
+        .filter_map(|mut prof| {
+            let warm_ms = verified_map.get(&prof.id).copied()?;
+            if warm_ms > 0 {
+                prof.latency = Some(warm_ms);
+                Some(prof)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    live_verified.sort_by_key(|p| p.latency.unwrap_or(i64::MAX));
+    let total_live = live_verified.len();
+
+    let (profiles, summary) = if fast_filter {
+        let mut fast: Vec<ServerProfile> = Vec::new();
+        let mut mid: Vec<ServerProfile> = Vec::new();
+        for p in live_verified {
+            let ms = p.latency.unwrap_or(i64::MAX);
+            if ms <= MAX_FAST_PING_MS {
+                fast.push(p);
+            } else if ms <= ADAPTIVE_FALLBACK_MAX_MS {
+                mid.push(p);
+            }
+        }
+        fast.truncate(FINAL_MAX_KEEP);
+        let fast_count = fast.len();
+        let mut mid_count = 0usize;
+        if fast.len() < ADAPTIVE_MIN_FAST_COUNT {
+            let need = ADAPTIVE_MIN_FAST_COUNT - fast.len();
+            for p in mid.into_iter().take(need) {
+                fast.push(p);
+                mid_count += 1;
+            }
+        }
+
+        if fast.is_empty() {
+            emit_import_progress(&mut on_progress, false, 100, 0, String::new());
+            return Err(if total_live > 0 {
+                format!(
+                    "0 verified servers ≤ {ADAPTIVE_FALLBACK_MAX_MS} ms ({total_live} live nodes were > {ADAPTIVE_FALLBACK_MAX_MS} ms). Uncheck 'Fast Filter (Smart ≤ 150ms)' to allow up to {UNFILTERED_MAX_MS} ms."
+                )
+            } else {
+                format!(
+                    "0 servers passed Stage 2 sing-box HTTP-204 check out of {raw_count} raw nodes."
+                )
+            });
+        }
+
+        let summary = if mid_count > 0 {
+            format!(
+                "Imported {} verified servers ({fast_count} ≤{MAX_FAST_PING_MS} ms + {mid_count} fallback 151–{ADAPTIVE_FALLBACK_MAX_MS} ms from {raw_count} raw)",
+                fast.len()
+            )
+        } else {
+            format!(
+                "Imported {} verified fast servers (≤{MAX_FAST_PING_MS} ms from {raw_count} raw)",
+                fast.len()
+            )
+        };
+        (fast, summary)
     } else {
-        format!("Imported {} server(s)", profiles.len())
+        let mut kept: Vec<ServerProfile> = live_verified
+            .into_iter()
+            .filter(|p| p.latency.map(|ms| ms <= UNFILTERED_MAX_MS).unwrap_or(false))
+            .collect();
+        kept.truncate(FINAL_MAX_KEEP);
+        if kept.is_empty() {
+            emit_import_progress(&mut on_progress, false, 100, 0, String::new());
+            return Err(format!(
+                "0 servers passed Stage 2 sing-box verification (≤ {UNFILTERED_MAX_MS} ms) from {raw_count} raw nodes."
+            ));
+        }
+        let summary = format!(
+            "Imported {} verified servers (≤{UNFILTERED_MAX_MS} ms from {raw_count} raw)",
+            kept.len()
+        );
+        (kept, summary)
     };
+
+    push_log(&logs, summary.as_str());
+    emit_import_progress(&mut on_progress, false, 100, profiles.len(), String::new());
 
     Ok(ImportOutput {
         profiles,
@@ -236,12 +383,17 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn import_text_or_url<F>(
     input: &str,
     group_id: i64,
     start_id: i64,
     fast_filter: bool,
     strict_tls: bool,
+    singbox_bin: Option<&Path>,
+    paths: &SutemiPaths,
+    cancel: &CancellationToken,
+    logs: Arc<Mutex<VecDeque<String>>>,
     mut on_progress: F,
 ) -> Result<ImportOutput, String>
 where
@@ -260,11 +412,14 @@ where
         emit_import_progress(
             &mut on_progress,
             true,
-            15,
+            12,
             0,
-            "Downloading subscription securely...".into(),
+            "Downloading subscription (4s timeout)...".into(),
         );
-        let text = match fetch_subscription_text(trimmed).await {
+        let text = match tokio::select! {
+            _ = cancel.cancelled() => Err("Download cancelled by user".to_string()),
+            r = fetch_subscription_text(trimmed) => r,
+        } {
             Ok(t) => t,
             Err(e) => {
                 emit_import_progress(&mut on_progress, false, 100, 0, String::new());
@@ -283,17 +438,26 @@ where
         start_id,
         fast_filter,
         strict_tls,
+        singbox_bin,
+        paths,
+        cancel,
+        logs,
         on_progress,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn import_from_url_candidates<F>(
     urls: &[String],
     group_id: i64,
     start_id: i64,
     fast_filter: bool,
     strict_tls: bool,
+    singbox_bin: Option<&Path>,
+    paths: &SutemiPaths,
+    cancel: &CancellationToken,
+    logs: Arc<Mutex<VecDeque<String>>>,
     mut on_progress: F,
 ) -> Result<ImportOutput, String>
 where
@@ -302,11 +466,11 @@ where
     emit_import_progress(
         &mut on_progress,
         true,
-        15,
+        12,
         0,
-        "Downloading server pool...".into(),
+        "Downloading server pool (4s mirror failover)...".into(),
     );
-    let (payload, winning_url) = match fetch_subscription_with_fallbacks(urls).await {
+    let (payload, winning_url) = match fetch_subscription_with_fallbacks(urls, cancel).await {
         Ok(res) => res,
         Err(e) => {
             emit_import_progress(&mut on_progress, false, 100, 0, String::new());
@@ -321,6 +485,10 @@ where
         start_id,
         fast_filter,
         strict_tls,
+        singbox_bin,
+        paths,
+        cancel,
+        logs,
         on_progress,
     )
     .await

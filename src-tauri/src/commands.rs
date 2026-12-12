@@ -3,7 +3,7 @@ use crate::core_manager::push_log;
 use crate::country::country_tier_score;
 use crate::network_doctor::run_network_doctor;
 use crate::network_probe::{race_top_candidates, run_latency_scan, run_speed_ip_scan};
-use crate::parser::MAX_FAST_PING_MS;
+use crate::parser::{sync_country_prefix_in_name, MAX_FAST_PING_MS};
 use crate::proxy_guard::disable_system_proxy;
 use crate::state::builtin_sources;
 use crate::subscription::{import_from_url_candidates, import_text_or_url};
@@ -308,18 +308,39 @@ pub async fn app_import(
         (gid, p.next_profile_id)
     };
 
+    let singbox_bin = engine.paths.resolve_core_binary(CoreKind::SingBox);
+    let cancel = CancellationToken::new();
+    {
+        let mut slot = engine.scan_cancel.lock().await;
+        if let Some(prev) = slot.take() {
+            prev.cancel();
+        }
+        *slot = Some(cancel.clone());
+    }
+
     let app_prog = app.clone();
-    let result = import_text_or_url(
+    let res = import_text_or_url(
         &text,
         target_group_id,
         start_id,
         use_smart,
         use_strict,
+        singbox_bin.as_deref(),
+        &engine.paths,
+        &cancel,
+        Arc::clone(&engine.logs),
         move |evt| {
             let _ = app_prog.emit("app:latency-progress", &evt);
         },
     )
-    .await?;
+    .await;
+
+    {
+        let mut slot = engine.scan_cancel.lock().await;
+        *slot = None;
+    }
+
+    let result = res?;
 
     {
         let mut p = engine.persisted.lock().await;
@@ -407,18 +428,39 @@ pub async fn app_add_builtin(
     urls.push(src.url.clone());
     urls.extend(src.fallback_urls.iter().cloned());
 
+    let singbox_bin = engine.paths.resolve_core_binary(CoreKind::SingBox);
+    let cancel = CancellationToken::new();
+    {
+        let mut slot = engine.scan_cancel.lock().await;
+        if let Some(prev) = slot.take() {
+            prev.cancel();
+        }
+        *slot = Some(cancel.clone());
+    }
+
     let app_prog = app.clone();
-    let result = import_from_url_candidates(
+    let res = import_from_url_candidates(
         &urls,
         provisional_gid,
         start_id,
         use_smart,
         use_strict,
+        singbox_bin.as_deref(),
+        &engine.paths,
+        &cancel,
+        Arc::clone(&engine.logs),
         move |evt| {
             let _ = app_prog.emit("app:latency-progress", &evt);
         },
     )
-    .await?;
+    .await;
+
+    {
+        let mut slot = engine.scan_cancel.lock().await;
+        *slot = None;
+    }
+
+    let result = res?;
 
     {
         let mut p = engine.persisted.lock().await;
@@ -546,33 +588,14 @@ pub async fn app_test_latency(
 
     let scan = res?;
 
-    let prune_ids: HashSet<i64> = if should_prune && !scan.cancelled {
-        scan.results
-            .iter()
-            .filter_map(|(&id, &ms)| {
-                if ms <= 0 || (fast_limit_on && ms > MAX_FAST_PING_MS) {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    } else {
-        HashSet::new()
-    };
-
-    if !prune_ids.is_empty() {
-        let running_pruned = {
-            let rt = engine.runtime.lock().await;
-            rt.status
-                .running_id
-                .map(|rid| prune_ids.contains(&rid))
-                .unwrap_or(false)
-        };
-        if running_pruned {
-            let _ = engine.disconnect_inner().await;
+    let running_id = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state == "running" {
+            rt.status.running_id
+        } else {
+            None
         }
-    }
+    };
 
     let mut summary: Option<String> = None;
     {
@@ -582,33 +605,73 @@ pub async fn app_test_latency(
                 node.latency = Some(ms);
             }
         }
-        if !prune_ids.is_empty() {
-            let before = p.profiles.len();
-            p.profiles.retain(|n| !prune_ids.contains(&n.id));
-            let removed = before.saturating_sub(p.profiles.len());
-            let kept_tested = scan.results.len().saturating_sub(prune_ids.len());
-            let cap_note = if fast_limit_on {
-                format!(" (≤ {MAX_FAST_PING_MS} ms)")
+
+        let mut dead_removed = 0usize;
+        let mut slow_removed = 0usize;
+
+        if should_prune && !scan.cancelled {
+            let mut prune_ids: HashSet<i64> = HashSet::new();
+
+            // 1. Delete only genuinely dead (Timeout / Error / Dead) nodes, NEVER the active running_id
+            for (&id, &ms) in &scan.results {
+                if ms <= 0 && Some(id) != running_id {
+                    prune_ids.insert(id);
+                }
+            }
+            dead_removed = prune_ids.len();
+
+            // 2. Do NOT delete working >150ms nodes if fewer than 10 fast (<=150ms) servers would remain
+            if fast_limit_on {
+                let fast_survivors = p
+                    .profiles
+                    .iter()
+                    .filter(|n| !prune_ids.contains(&n.id))
+                    .filter(|n| {
+                        n.latency
+                            .map(|ms| ms > 0 && ms <= MAX_FAST_PING_MS)
+                            .unwrap_or(false)
+                    })
+                    .count();
+
+                if fast_survivors >= 10 {
+                    let total_after_dead = p.profiles.iter().filter(|n| !prune_ids.contains(&n.id)).count();
+                    let mut remaining_budget = total_after_dead.saturating_sub(10);
+                    for (&id, &ms) in &scan.results {
+                        if remaining_budget == 0 {
+                            break;
+                        }
+                        if ms > MAX_FAST_PING_MS && Some(id) != running_id && prune_ids.insert(id) {
+                            slow_removed += 1;
+                            remaining_budget -= 1;
+                        }
+                    }
+                }
+            }
+
+            if !prune_ids.is_empty() {
+                p.profiles.retain(|n| !prune_ids.contains(&n.id));
+            }
+
+            let working_tested = scan.results.values().filter(|&&ms| ms > 0).count();
+            let total_removed = dead_removed + slow_removed;
+            if total_removed > 0 {
+                summary = Some(format!(
+                    "Ping all: {working_tested} live, {dead_removed} dead removed{}",
+                    if slow_removed > 0 {
+                        format!(", {slow_removed} slow >{MAX_FAST_PING_MS} ms trimmed")
+                    } else {
+                        String::new()
+                    }
+                ));
+                push_log(
+                    &engine.logs,
+                    format!(
+                        "Ping all cleanup: {working_tested} live, {dead_removed} dead removed, {slow_removed} slow trimmed (active server protected)"
+                    ),
+                );
             } else {
-                String::new()
-            };
-            summary = Some(format!(
-                "Ping all: {kept_tested} kept{cap_note}, {removed} slow/offline removed"
-            ));
-            push_log(
-                &engine.logs,
-                format!("Ping all cleanup: {kept_tested} kept{cap_note}, {removed} slow/offline removed"),
-            );
-        } else if should_prune && !scan.cancelled {
-            let kept_tested = scan.results.len();
-            let cap_note = if fast_limit_on {
-                format!(" (≤ {MAX_FAST_PING_MS} ms)")
-            } else {
-                String::new()
-            };
-            summary = Some(format!(
-                "Ping all: all {kept_tested} server(s) passed{cap_note}"
-            ));
+                summary = Some(format!("Ping all: {working_tested} live server(s) verified"));
+            }
         }
 
         p.profiles.sort_by_key(|node| match node.latency {
@@ -710,6 +773,7 @@ pub async fn app_test_speed_ip(
                 if !item.country.is_empty() && item.country != "WW" {
                     node.country = item.country;
                     node.country_verified = true;
+                    node.name = sync_country_prefix_in_name(&node.name, &node.country);
                 }
                 if !item.asn.is_empty() {
                     node.asn = item.asn;
@@ -763,6 +827,7 @@ pub async fn app_check_ai(
             if !report.country.is_empty() && report.country != "WW" {
                 node.country = report.country.clone();
                 node.country_verified = true;
+                node.name = sync_country_prefix_in_name(&node.name, &report.country);
             }
             if !report.asn.is_empty() {
                 node.asn = report.asn.clone();

@@ -257,6 +257,8 @@ pub struct EngineMeta {
     pub xray_available: bool,
     pub wintun_available: bool,
     pub core_path: String,
+    #[serde(default)]
+    pub is_preview: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

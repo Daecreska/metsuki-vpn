@@ -57,6 +57,7 @@ impl Default for RuntimeState {
                 xray_available: false,
                 wintun_available: false,
                 core_path: String::new(),
+                is_preview: false,
             },
             status: TunnelStatus {
                 state: "stopped".into(),
@@ -134,7 +135,7 @@ impl SharedEngine {
             )
         } else {
             let msg = "sing-box.exe not found in runtime/core/. Run setup.ps1 to install the official core.".to_string();
-            push_log(&self.logs, &msg);
+            push_log(&self.logs, msg.as_str());
             ("error".to_string(), msg, String::new(), String::new())
         };
 
@@ -148,6 +149,7 @@ impl SharedEngine {
             xray_available: xray_bin.is_some(),
             wintun_available: wintun_ok,
             core_path,
+            is_preview: false,
         };
         if !core_version.is_empty() {
             rt.status.version = core_version;

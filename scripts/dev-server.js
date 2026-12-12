@@ -115,9 +115,13 @@ const BUILTIN_SOURCES = [
 ];
 
 const MAX_FAST_PING_MS = 150;
-const FAST_PROBE_TIMEOUT_MS = 400;
+const ADAPTIVE_FALLBACK_MAX_MS = 260;
+const ADAPTIVE_MIN_FAST_COUNT = 15;
+const UNFILTERED_MAX_MS = 500;
+const FAST_PROBE_TIMEOUT_MS = 450;
+const MAX_NODES_PER_SUBNET_24 = 2;
 const SMART_FILTER_KEEP = 200;
-const SMART_FILTER_PROBE_POOL = 800;
+const SMART_FILTER_PROBE_POOL = 900;
 
 const state = {
   nextProfileId: 5,
@@ -293,11 +297,12 @@ function buildSnapshot(importSummary = null) {
       phase: 'ready',
       message: '',
       coreKind: state.preferences.coreKind,
-      coreVersion: state.preferences.coreKind === 'xray' ? 'Xray 25.1.30 (preview)' : 'sing-box 1.11.4 (preview)',
+      coreVersion: 'Preview Mode (Demo)',
       singboxAvailable: true,
       xrayAvailable: true,
       wintunAvailable: true,
       corePath: 'runtime/core/sing-box.exe',
+      isPreview: true,
     },
     status: {
       state: state.connected ? 'running' : 'stopped',
@@ -863,10 +868,55 @@ function parseSubscriptionPayload(raw) {
 
   const seen = new Set();
   return parsed.filter(n => {
+    if (isDecoyHost(n.address)) return false;
     if (seen.has(n.dedupKey)) return false;
     seen.add(n.dedupKey);
     return true;
   });
+}
+
+function isDecoyHost(host) {
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  return (
+    h === 'chat.openai.com' ||
+    h === 'chatgpt.com' ||
+    h === 'speedtest.net' ||
+    h === 'www.speedtest.net' ||
+    h === 'google.com' ||
+    h === 'www.google.com' ||
+    h.endsWith('.speedtest.net') ||
+    h.endsWith('.chatgpt.com') ||
+    h.endsWith('.openai.com')
+  );
+}
+
+function isCdnFrontIp(host) {
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+  if (!net.isIPv4(h)) return false;
+  const parts = h.split('.').map(Number);
+  return (
+    (parts[0] === 104 && parts[1] >= 16 && parts[1] <= 31) ||
+    (parts[0] === 172 && parts[1] >= 64 && parts[1] <= 71) ||
+    (parts[0] === 162 && (parts[1] === 158 || parts[1] === 159))
+  );
+}
+
+function subnet24Key(host) {
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+  if (!net.isIPv4(h)) return null;
+  const parts = h.split('.');
+  return `${parts[0]}.${parts[1]}.${parts[2]}`;
+}
+
+function syncNameCountryPrefix(name, newCc) {
+  const cc = String(newCc || '').trim().toUpperCase();
+  if (!cc || cc === 'WW' || !/^[A-Z]{2}$/.test(cc)) return String(name || '');
+  const trimmed = String(name || '').trim();
+  if (/^\[[A-Za-z]{2}\]/.test(trimmed)) {
+    const rest = trimmed.slice(4).trimStart();
+    return rest ? `[${cc}] ${rest}` : `[${cc}]`;
+  }
+  return trimmed ? `[${cc}] ${trimmed}` : `[${cc}]`;
 }
 
 function nodePriorityScore(n) {
@@ -917,18 +967,32 @@ async function runPoolConcurrent(items, concurrency, worker) {
 
 async function fastFilterNodes(nodes, fastFilter, strictTls) {
   const totalRaw = nodes.length;
-  let candidates = nodes.filter(n => !(strictTls && n.insecure));
+  let candidates = nodes.filter(
+    n => !(strictTls && n.insecure) && !isDecoyHost(n.address) && !isCdnFrontIp(n.address)
+  );
 
-  if (!fastFilter || !candidates.length) {
-    return { kept: candidates.map(n => ({ node: n, ms: null })), totalRaw };
+  if (!candidates.length) {
+    return { kept: [], totalRaw, summaryNote: '' };
   }
 
   candidates.sort((a, b) => nodePriorityScore(b) - nodePriorityScore(a));
-  candidates = candidates.slice(0, SMART_FILTER_PROBE_POOL);
 
-  const probed = await runPoolConcurrent(candidates, 48, async node => {
+  const subnetCounts = new Map();
+  const deduped = [];
+  for (const n of candidates) {
+    const sub = subnet24Key(n.address);
+    if (sub) {
+      const c = subnetCounts.get(sub) || 0;
+      if (c >= MAX_NODES_PER_SUBNET_24) continue;
+      subnetCounts.set(sub, c + 1);
+    }
+    deduped.push(n);
+    if (deduped.length >= SMART_FILTER_PROBE_POOL) break;
+  }
+
+  const probed = await runPoolConcurrent(deduped, 48, async node => {
     const ms = await probeTcp(node.address, node.port, FAST_PROBE_TIMEOUT_MS);
-    if (ms !== null && ms <= MAX_FAST_PING_MS) {
+    if (ms !== null && ms > 0) {
       return { node, ms };
     }
     return null;
@@ -936,10 +1000,34 @@ async function fastFilterNodes(nodes, fastFilter, strictTls) {
 
   const alive = probed
     .filter(Boolean)
-    .sort((a, b) => (a.ms - b.ms) || (nodePriorityScore(b.node) - nodePriorityScore(a.node)))
-    .slice(0, SMART_FILTER_KEEP);
+    .sort((a, b) => (a.ms - b.ms) || (nodePriorityScore(b.node) - nodePriorityScore(a.node)));
 
-  return { kept: alive, totalRaw };
+  if (!fastFilter) {
+    const kept = alive.filter(item => item.ms <= UNFILTERED_MAX_MS).slice(0, SMART_FILTER_KEEP);
+    return {
+      kept,
+      totalRaw,
+      summaryNote: `${kept.length} verified (≤ ${UNFILTERED_MAX_MS} ms from ${totalRaw} raw)`,
+    };
+  }
+
+  const fast = alive.filter(item => item.ms <= MAX_FAST_PING_MS).slice(0, SMART_FILTER_KEEP);
+  const mid = alive.filter(item => item.ms > MAX_FAST_PING_MS && item.ms <= ADAPTIVE_FALLBACK_MAX_MS);
+  const fastCount = fast.length;
+  let midCount = 0;
+  if (fast.length < ADAPTIVE_MIN_FAST_COUNT) {
+    const need = ADAPTIVE_MIN_FAST_COUNT - fast.length;
+    for (const item of mid.slice(0, need)) {
+      fast.push(item);
+      midCount++;
+    }
+  }
+
+  const summaryNote = midCount > 0
+    ? `${fast.length} servers (${fastCount} ≤${MAX_FAST_PING_MS} ms + ${midCount} fallback 151–${ADAPTIVE_FALLBACK_MAX_MS} ms from ${totalRaw} raw)`
+    : `${fast.length} fast servers (≤ ${MAX_FAST_PING_MS} ms from ${totalRaw} raw)`;
+
+  return { kept: fast, totalRaw, summaryNote };
 }
 
 function makeServerProfile(id, groupId, node, tcpMs) {
@@ -982,14 +1070,27 @@ function sortProfilesAscendingByLatency() {
 
 function fetchText(urlStr, redirectsLeft = 4) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (err) reject(err);
+      else resolve(val);
+    };
     const mod = String(urlStr).startsWith('http://') ? http : https;
-    const req = mod.get(urlStr, { timeout: 14000, headers: { 'User-Agent': 'Sutemi/2.0' } }, res => {
+    const req = mod.get(urlStr, { timeout: 4000, headers: { 'User-Agent': 'Sutemi/2.0' } }, res => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
-        return fetchText(new URL(res.headers.location, urlStr).toString(), redirectsLeft - 1).then(resolve, reject);
+        res.resume();
+        clearTimeout(hardTimer);
+        return fetchText(new URL(res.headers.location, urlStr).toString(), redirectsLeft - 1).then(
+          val => finish(null, val),
+          err => finish(err),
+        );
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
         res.resume();
-        return reject(new Error(`HTTP ${res.statusCode}`));
+        return finish(new Error(`HTTP ${res.statusCode}`));
       }
       const chunks = [];
       let total = 0;
@@ -997,9 +1098,13 @@ function fetchText(urlStr, redirectsLeft = 4) {
         total += c.length;
         if (total <= 8 * 1024 * 1024) chunks.push(c);
       });
-      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      res.on('end', () => finish(null, Buffer.concat(chunks).toString('utf8')));
+      res.on('error', err => finish(err));
     });
-    req.on('error', reject);
+    const hardTimer = setTimeout(() => {
+      req.destroy(new Error('Request timed out after 4s'));
+    }, 4000);
+    req.on('error', err => finish(err));
     req.on('timeout', () => {
       req.destroy(new Error('Request timed out'));
     });
@@ -1274,7 +1379,7 @@ async function handleApi(req, res, urlPath) {
         });
       }
 
-      const { kept, totalRaw } = await fastFilterNodes(parsed, fastFilter, strictTls);
+      const { kept, totalRaw, summaryNote } = await fastFilterNodes(parsed, fastFilter, strictTls);
       sendSse('latency-progress', {
         kind: 'importing',
         scanning: false,
@@ -1286,9 +1391,11 @@ async function handleApi(req, res, urlPath) {
         label: '',
       });
 
-      if (fastFilter && totalRaw > 0 && !kept.length) {
+      if (totalRaw > 0 && !kept.length) {
         return sendJson(res, 400, {
-          error: `No servers responded with ping ≤ ${MAX_FAST_PING_MS} ms (checked ${totalRaw} nodes). Uncheck 'Fast Filter (Ping ≤ 150 ms)' in Server Pools to import without the 150 ms cap.`,
+          error: fastFilter
+            ? `0 servers responded within ≤ ${ADAPTIVE_FALLBACK_MAX_MS} ms (checked ${totalRaw} nodes). Uncheck 'Fast Filter (Smart ≤ 150ms)' in Server Pools to allow up to ${UNFILTERED_MAX_MS} ms.`
+            : `0 servers responded within ≤ ${UNFILTERED_MAX_MS} ms (checked ${totalRaw} nodes).`,
         });
       }
 
@@ -1311,9 +1418,7 @@ async function handleApi(req, res, urlPath) {
         state.selectedProfileId = state.profiles[0].id;
       }
 
-      const summary = fastFilter
-        ? `Imported ${addedCount} fast server(s) (≤ ${MAX_FAST_PING_MS} ms) from ${totalRaw} raw nodes`
-        : `Imported ${addedCount} server(s)`;
+      const summary = summaryNote ? `Imported ${summaryNote}` : `Imported ${addedCount} server(s)`;
       pushLog(summary);
       return sendJson(res, 200, emitState(summary));
     }
@@ -1363,7 +1468,7 @@ async function handleApi(req, res, urlPath) {
         });
       }
 
-      const { kept, totalRaw } = await fastFilterNodes(parsed, fastFilter, strictTls);
+      const { kept, totalRaw, summaryNote } = await fastFilterNodes(parsed, fastFilter, strictTls);
       sendSse('latency-progress', {
         kind: 'importing',
         scanning: false,
@@ -1375,9 +1480,11 @@ async function handleApi(req, res, urlPath) {
         label: '',
       });
 
-      if (fastFilter && totalRaw > 0 && !kept.length) {
+      if (totalRaw > 0 && !kept.length) {
         return sendJson(res, 400, {
-          error: `${src.name}: 0 servers responded with ping ≤ ${MAX_FAST_PING_MS} ms (checked ${totalRaw} nodes). Uncheck 'Fast Filter (Ping ≤ 150 ms)' in Server Pools to import without the 150 ms cap.`,
+          error: fastFilter
+            ? `${src.name}: 0 servers responded within ≤ ${ADAPTIVE_FALLBACK_MAX_MS} ms (checked ${totalRaw} nodes). Uncheck 'Fast Filter (Smart ≤ 150ms)' in Server Pools to allow up to ${UNFILTERED_MAX_MS} ms.`
+            : `${src.name}: 0 servers responded within ≤ ${UNFILTERED_MAX_MS} ms (checked ${totalRaw} nodes).`,
         });
       }
 
@@ -1413,9 +1520,7 @@ async function handleApi(req, res, urlPath) {
         state.selectedProfileId = state.profiles[0].id;
       }
 
-      const summary = fastFilter
-        ? `${src.name}: imported ${kept.length} fast server(s) (≤ ${MAX_FAST_PING_MS} ms) from ${totalRaw} raw nodes`
-        : `${src.name}: imported ${kept.length} server(s)`;
+      const summary = `${src.name}: imported ${summaryNote || `${kept.length} server(s)`}`;
       pushLog(summary);
       return sendJson(res, 200, emitState(summary));
     }
@@ -1477,28 +1582,47 @@ async function handleApi(req, res, urlPath) {
 
       let summary = null;
       if (shouldPrune && !state.scanCancelled) {
+        const activeId = state.connected ? state.runningId : null;
         const pruneIds = new Set();
+        let deadRemoved = 0;
+        let slowRemoved = 0;
+
         for (const [id, ms] of results.entries()) {
-          if (ms <= 0 || (fastLimitOn && ms > MAX_FAST_PING_MS)) {
+          if (ms <= 0 && id !== activeId) {
             pruneIds.add(id);
+            deadRemoved++;
           }
         }
-        if (pruneIds.size > 0) {
-          if (state.runningId && pruneIds.has(state.runningId)) {
-            state.connected = false;
-            state.runningId = null;
-            state.connectedSince = null;
+
+        if (fastLimitOn) {
+          const fastSurvivors = state.profiles.filter(
+            p => !pruneIds.has(p.id) && typeof p.latency === 'number' && p.latency > 0 && p.latency <= MAX_FAST_PING_MS
+          ).length;
+
+          if (fastSurvivors >= 10) {
+            const afterDead = state.profiles.filter(p => !pruneIds.has(p.id)).length;
+            let budget = Math.max(0, afterDead - 10);
+            for (const [id, ms] of results.entries()) {
+              if (budget <= 0) break;
+              if (ms > MAX_FAST_PING_MS && id !== activeId && !pruneIds.has(id)) {
+                pruneIds.add(id);
+                slowRemoved++;
+                budget--;
+              }
+            }
           }
-          const before = state.profiles.length;
+        }
+
+        if (pruneIds.size > 0) {
           state.profiles = state.profiles.filter(p => !pruneIds.has(p.id));
-          const removed = before - state.profiles.length;
-          const keptTested = results.size - pruneIds.size;
-          const capNote = fastLimitOn ? ` (≤ ${MAX_FAST_PING_MS} ms)` : '';
-          summary = `Ping all: ${keptTested} kept${capNote}, ${removed} slow/offline removed`;
+        }
+
+        const workingTested = Array.from(results.values()).filter(ms => ms > 0).length;
+        if (deadRemoved + slowRemoved > 0) {
+          summary = `Ping all: ${workingTested} live, ${deadRemoved} dead removed${slowRemoved > 0 ? `, ${slowRemoved} slow >${MAX_FAST_PING_MS} ms trimmed` : ''}`;
           pushLog(summary);
         } else {
-          const capNote = fastLimitOn ? ` (≤ ${MAX_FAST_PING_MS} ms)` : '';
-          summary = `Ping all: all ${results.size} server(s) passed${capNote}`;
+          summary = `Ping all: ${workingTested} live server(s) verified`;
         }
       }
 
@@ -1519,6 +1643,7 @@ async function handleApi(req, res, urlPath) {
         p.downloadBps = Math.round((85 + Math.random() * 190) * 1e6);
         if (!p.country || p.country === 'WW') p.country = 'NL';
         p.countryVerified = true;
+        p.name = syncNameCountryPrefix(p.name, p.country);
         if (!p.ipOut) p.ipOut = `185.212.44.${10 + (p.id % 200)}`;
         if (!p.asn) p.asn = 'AS24940';
       }
@@ -1575,6 +1700,7 @@ async function handleApi(req, res, urlPath) {
       if (active) {
         active.country = detectedCountry;
         active.countryVerified = true;
+        active.name = syncNameCountryPrefix(active.name, detectedCountry);
         active.ipOut = exitIp;
         active.asn = asn;
         active.aiStatus = 'clean';

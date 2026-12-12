@@ -6,20 +6,27 @@ use chrono::Utc;
 use fancy_regex::Regex;
 use once_cell::sync::Lazy;
 use serde_json::{json, Map, Value};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub const MAX_FAST_PING_MS: i64 = 150;
-const FAST_PROBE_TIMEOUT_MS: u64 = 400;
+pub const ADAPTIVE_FALLBACK_MAX_MS: i64 = 260;
+pub const ADAPTIVE_MIN_FAST_COUNT: usize = 15;
+pub const UNFILTERED_MAX_MS: i64 = 500;
+const TCP_PREFILTER_TIMEOUT_MS: u64 = 450;
+const MAX_NODES_PER_SUBNET_24: usize = 2;
 const MAX_NODES_PER_IMPORT: usize = 4000;
-const SMART_FILTER_KEEP: usize = 200;
-const SMART_FILTER_PROBE_POOL: usize = 800;
+const STAGE1_TCP_PROBE_POOL: usize = 900;
+pub const STAGE2_VERIFY_CAP: usize = 240;
+pub const FINAL_MAX_KEEP: usize = 200;
 
 #[derive(Debug, Clone)]
 pub struct ParsedNode {
@@ -54,6 +61,64 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || ((v6.segments()[0] & 0xfe00) == 0xfc00)
                 || ((v6.segments()[0] & 0xffc0) == 0xfe80)
         }
+    }
+}
+
+pub fn is_decoy_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    matches!(
+        trimmed.as_str(),
+        "chat.openai.com" | "chatgpt.com" | "speedtest.net" | "www.speedtest.net" | "google.com" | "www.google.com"
+    ) || trimmed.ends_with(".speedtest.net")
+        || trimmed.ends_with(".chatgpt.com")
+        || trimmed.ends_with(".openai.com")
+}
+
+pub fn is_cdn_front_ip(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    let Ok(ip) = trimmed.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let o = ip.octets();
+    (o[0] == 104 && (16..=31).contains(&o[1]))
+        || (o[0] == 172 && (64..=71).contains(&o[1]))
+        || (o[0] == 162 && (158..=159).contains(&o[1]))
+}
+
+pub fn subnet_24_key(host: &str) -> Option<String> {
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    let ip = trimmed.parse::<Ipv4Addr>().ok()?;
+    let o = ip.octets();
+    Some(format!("{}.{}.{}", o[0], o[1], o[2]))
+}
+
+pub fn sync_country_prefix_in_name(name: &str, new_cc: &str) -> String {
+    let cc = new_cc.trim().to_ascii_uppercase();
+    if cc.is_empty() || cc == "WW" || cc.len() != 2 || !cc.chars().all(|c| c.is_ascii_alphabetic()) {
+        return name.to_string();
+    }
+    let trimmed = name.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'['
+        && bytes[3] == b']'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2].is_ascii_alphabetic()
+    {
+        let rest = trimmed[4..].trim_start();
+        if rest.is_empty() {
+            format!("[{cc}]")
+        } else {
+            format!("[{cc}] {rest}")
+        }
+    } else if trimmed.is_empty() {
+        format!("[{cc}]")
+    } else {
+        format!("[{cc}] {trimmed}")
     }
 }
 
@@ -1110,7 +1175,7 @@ pub fn parse_subscription_payload(raw_text: &str) -> Vec<ParsedNode> {
     let mut seen = HashSet::new();
     parsed
         .into_iter()
-        .filter(|n| seen.insert(n.dedup_key.clone()))
+        .filter(|n| !is_decoy_host(&n.address) && seen.insert(n.dedup_key.clone()))
         .collect()
 }
 
@@ -1132,48 +1197,74 @@ fn node_priority_score(n: &ParsedNode) -> i32 {
     score
 }
 
-/// Filters & TCP-probes parsed nodes in parallel using Tokio + Semaphore (400 ms socket timeout),
-/// strictly dropping any node that fails, times out, or exceeds MAX_FAST_PING_MS (150 ms).
-pub async fn smart_filter_nodes(
+/// Stage 1: Anti-spam pre-filter & fast TCP socket check (450 ms).
+/// - Enforces strict TLS filter (when requested) and decoy host rejection.
+/// - Deduplicates IPv4 /24 subnets (max 2 nodes per /24) so IP clones cannot flood the pool.
+/// - Never accepts CDN front IPs or direct nodes into the final list on TCP alone;
+///   returns prioritized candidates (up to `max_candidates`) for Stage 2 real sing-box URL verification.
+pub async fn pre_filter_tcp_candidates(
     nodes: Vec<ParsedNode>,
-    smart_filter: bool,
     strict_tls: bool,
-) -> (Vec<(ParsedNode, Option<i64>)>, usize) {
+    max_candidates: usize,
+    cancel: &CancellationToken,
+) -> (Vec<(ParsedNode, i64)>, usize) {
     let total_raw = nodes.len();
-    let mut candidates: Vec<ParsedNode> = nodes
+    let mut filtered: Vec<ParsedNode> = nodes
         .into_iter()
-        .filter(|n| !(strict_tls && n.insecure))
+        .filter(|n| !(strict_tls && n.insecure) && !is_decoy_host(&n.address))
         .collect();
 
-    if !smart_filter || candidates.is_empty() {
-        return (candidates.into_iter().map(|n| (n, None)).collect(), total_raw);
+    if filtered.is_empty() || cancel.is_cancelled() {
+        return (Vec::new(), total_raw);
     }
 
-    candidates.sort_by(|a, b| node_priority_score(b).cmp(&node_priority_score(a)));
-    candidates.truncate(SMART_FILTER_PROBE_POOL);
+    // Prioritize direct (non-CDN-front) high-tier protocols when picking /24 subnet representatives
+    filtered.sort_by_key(|n| (is_cdn_front_ip(&n.address), Reverse(node_priority_score(n))));
+
+    let mut subnet_counts: HashMap<String, usize> = HashMap::new();
+    let mut deduped = Vec::with_capacity(filtered.len().min(STAGE1_TCP_PROBE_POOL));
+    for n in filtered {
+        if let Some(sub) = subnet_24_key(&n.address) {
+            let count = subnet_counts.entry(sub).or_insert(0);
+            if *count >= MAX_NODES_PER_SUBNET_24 {
+                continue;
+            }
+            *count += 1;
+        }
+        deduped.push(n);
+        if deduped.len() >= STAGE1_TCP_PROBE_POOL {
+            break;
+        }
+    }
 
     let sem = Arc::new(Semaphore::new(64));
-    let mut handles = Vec::with_capacity(candidates.len());
+    let mut handles = Vec::with_capacity(deduped.len());
 
-    for node in candidates {
+    for node in deduped {
         let permit_sem = Arc::clone(&sem);
+        let tok = cancel.clone();
         handles.push(tokio::spawn(async move {
+            if tok.is_cancelled() {
+                return None;
+            }
             let _permit = permit_sem.acquire_owned().await.ok()?;
+            if tok.is_cancelled() {
+                return None;
+            }
             let target = format!("{}:{}", node.address, node.port);
             let started = Instant::now();
-            match timeout(
-                Duration::from_millis(FAST_PROBE_TIMEOUT_MS),
-                TcpStream::connect(&target),
-            )
-            .await
-            {
+            let res = tokio::select! {
+                _ = tok.cancelled() => return None,
+                r = timeout(
+                    Duration::from_millis(TCP_PREFILTER_TIMEOUT_MS),
+                    TcpStream::connect(&target),
+                ) => r,
+            };
+            match res {
                 Ok(Ok(_stream)) => {
                     let ms = started.elapsed().as_millis().max(1) as i64;
-                    if ms <= MAX_FAST_PING_MS {
-                        Some((node, Some(ms), ms))
-                    } else {
-                        None
-                    }
+                    let is_cdn = is_cdn_front_ip(&node.address);
+                    Some((node, ms, is_cdn))
                 }
                 _ => None,
             }
@@ -1187,14 +1278,16 @@ pub async fn smart_filter_nodes(
         }
     }
 
-    // Strictly sort by ascending ping (fastest first), tie-break by priority score
+    // Direct non-CDN nodes go first into Stage 2 sing-box verification; CDN fronts come after
+    // and will ONLY pass if Stage 2 real HTTPS proxy check succeeds.
     alive.sort_by(|a, b| {
         a.2.cmp(&b.2)
+            .then_with(|| a.1.cmp(&b.1))
             .then_with(|| node_priority_score(&b.0).cmp(&node_priority_score(&a.0)))
     });
-    alive.truncate(SMART_FILTER_KEEP);
+    alive.truncate(max_candidates);
 
-    let kept = alive.into_iter().map(|(n, ms, _)| (n, ms)).collect();
+    let kept = alive.into_iter().map(|(n, tcp_ms, _)| (n, tcp_ms)).collect();
     (kept, total_raw)
 }
 
