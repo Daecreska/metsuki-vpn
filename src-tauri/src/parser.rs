@@ -201,17 +201,16 @@ pub fn extract_share_link_lines_from_body(body_text: &str) -> Option<Vec<String>
         return None;
     }
 
-    let mut owned_decoded = String::new();
-    let text = if !SHARE_PROTO_ANY_RE.is_match(trimmed).unwrap_or(false) {
+    let text: std::borrow::Cow<'_, str> = if !SHARE_PROTO_ANY_RE.is_match(trimmed).unwrap_or(false)
+    {
         let decoded = decode_base64_safe(trimmed);
         if !decoded.is_empty() && SHARE_PROTO_ANY_RE.is_match(&decoded).unwrap_or(false) {
-            owned_decoded = decoded;
-            owned_decoded.as_str()
+            std::borrow::Cow::Owned(decoded)
         } else {
-            trimmed
+            std::borrow::Cow::Borrowed(trimmed)
         }
     } else {
-        trimmed
+        std::borrow::Cow::Borrowed(trimmed)
     };
 
     let lines = text

@@ -1145,7 +1145,7 @@ pub async fn delete_profiles_chunked(state: &AppEngineState, raw_ids: &[i64]) ->
         )
     };
     if is_conn && run_id > 0 && seen.contains(&run_id) {
-        handle_disconnect_inner(state).await?;
+        Box::pin(handle_disconnect_inner(state)).await?;
     }
 
     for chunk in clean_ids.chunks(500) {
@@ -2013,7 +2013,7 @@ pub async fn get_live_stats_inner(state: &AppEngineState) -> LiveStats {
 
             let raw = match res_opt.as_ref() {
                 Some(Value::Array(arr)) => arr.last(),
-                other => other.as_ref(),
+                other => other,
             };
             let Some(obj) = raw.and_then(|v| v.as_object()) else {
                 return LiveStats::default();
