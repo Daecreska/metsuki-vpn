@@ -3,8 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' ipc: http://ipc.localhost; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none';">
   <title>Sutemi</title>
+  <link rel="icon" type="image/png" href="icon.png">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -12,43 +13,7 @@
   <header class="topbar">
     <div class="brand">
       <div class="brand-mark">
-        <svg viewBox="0 0 100 100" aria-hidden="true">
-          <defs>
-            <linearGradient id="brandGlassFill" x1="15%" y1="10%" x2="85%" y2="90%">
-              <stop offset="0%" stop-color="#ffffff" stop-opacity="0.32"/>
-              <stop offset="50%" stop-color="#dbeaff" stop-opacity="0.14"/>
-              <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06"/>
-            </linearGradient>
-            <linearGradient id="brandGlassStroke" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stop-color="#ffffff"/>
-              <stop offset="45%" stop-color="#cfe6ff"/>
-              <stop offset="80%" stop-color="#e3d4ff"/>
-              <stop offset="100%" stop-color="#aef7ea"/>
-            </linearGradient>
-            <linearGradient id="brandCrownFill" x1="20%" y1="0%" x2="80%" y2="100%">
-              <stop offset="0%" stop-color="#ffffff"/>
-              <stop offset="65%" stop-color="#e6f0ff"/>
-              <stop offset="100%" stop-color="#c3f7ec"/>
-            </linearGradient>
-          </defs>
-          <path d="M50 9 L83 22 V48 C83 69 68 83 50 91 C32 83 17 69 17 48 V22 Z"
-                fill="url(#brandGlassFill)"
-                stroke="url(#brandGlassStroke)"
-                stroke-width="4.2"
-                stroke-linejoin="round"/>
-          <path d="M24 26 Q50 16 76 26"
-                fill="none"
-                stroke="#ffffff"
-                stroke-opacity="0.62"
-                stroke-width="2.2"
-                stroke-linecap="round"/>
-          <path d="M31 58 L35 37 L44 46 L50 31 L56 46 L65 37 L69 58 Z"
-                fill="url(#brandCrownFill)"
-                stroke="#ffffff"
-                stroke-width="1.5"
-                stroke-linejoin="round"/>
-          <rect x="33" y="63" width="34" height="5" rx="2.5" fill="url(#brandCrownFill)"/>
-        </svg>
+        <img src="icon.png" alt="Sutemi" class="brand-icon-img" draggable="false">
       </div>
       <div>
         <div class="brand-name">SUTEMI</div>

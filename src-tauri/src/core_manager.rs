@@ -238,7 +238,7 @@ pub fn spawn_core_process(
     if let Some(stdout) = child.stdout.take() {
         let log_sink = Arc::clone(&logs);
         let prefix = kind.as_str().to_string();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 if !line.trim().is_empty() {
@@ -251,7 +251,7 @@ pub fn spawn_core_process(
     if let Some(stderr) = child.stderr.take() {
         let log_sink = Arc::clone(&logs);
         let prefix = kind.as_str().to_string();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 if !line.trim().is_empty() {

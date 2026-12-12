@@ -456,6 +456,11 @@ pub fn run() {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_proxy_emergency_sync();
+        let crash_dir = crate::state::resolve_local_data_dir().join("Sutemi");
+        let _ = std::fs::create_dir_all(&crash_dir);
+        let crash_file = crash_dir.join("crash.log");
+        let ts = Utc::now().to_rfc3339();
+        let _ = std::fs::write(&crash_file, format!("[{ts}] Sutemi panic: {info}\n"));
         prev_hook(info);
     }));
     install_console_ctrl_handler();

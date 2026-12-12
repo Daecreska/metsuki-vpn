@@ -17,7 +17,7 @@ const TRAFFIC_INTERVAL_SECS: u64 = 2;
 pub fn spawn_background_monitors(app: AppHandle, engine: Arc<SharedEngine>) {
     // 1. Live Traffic B/s monitor (every 2s via Clash API)
     let engine_traffic = Arc::clone(&engine);
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let client = build_local_api_client();
         loop {
             tokio::time::sleep(Duration::from_secs(TRAFFIC_INTERVAL_SECS)).await;
@@ -75,7 +75,7 @@ pub fn spawn_background_monitors(app: AppHandle, engine: Arc<SharedEngine>) {
     });
 
     // 2. Silent Zero-Drop Self-Healing Watchdog (every 45s)
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let client = build_local_api_client();
         let mut consecutive_failures: u32 = 0;
         let mut baseline_rtt_ms: Option<i64> = None;
