@@ -3,9 +3,10 @@ use crate::core_manager::push_log;
 use crate::country::country_tier_score;
 use crate::network_doctor::run_network_doctor;
 use crate::network_probe::{race_top_candidates, run_latency_scan, run_speed_ip_scan};
+use crate::parser::MAX_FAST_PING_MS;
 use crate::proxy_guard::disable_system_proxy;
 use crate::state::builtin_sources;
-use crate::subscription::import_text_or_url;
+use crate::subscription::{import_from_url_candidates, import_text_or_url};
 use crate::types::{
     AiCheckReport, CoreKind, FullSnapshot, LiveStats, NetworkDoctorReport, ServerGroup,
     ServerProfile, SpeedMeasureResult,
@@ -223,6 +224,7 @@ pub async fn app_update_leak_guard(
     block_ipv6: Option<bool>,
     block_ads: Option<bool>,
     strict_tls: Option<bool>,
+    smart_filter: Option<bool>,
 ) -> Result<FullSnapshot, String> {
     {
         let mut p = engine.persisted.lock().await;
@@ -234,6 +236,9 @@ pub async fn app_update_leak_guard(
         }
         if let Some(st) = strict_tls {
             p.preferences.strict_tls_default = st;
+        }
+        if let Some(sf) = smart_filter {
+            p.preferences.smart_filter_default = sf;
         }
     }
     engine.persist_now().await;
@@ -388,15 +393,23 @@ pub async fn app_add_builtin(
         let existing = p
             .groups
             .iter()
-            .find(|g| g.source_id.as_deref() == Some(src.id.as_str()) || g.url == src.url)
+            .find(|g| {
+                g.source_id.as_deref() == Some(src.id.as_str())
+                    || g.url == src.url
+                    || src.fallback_urls.iter().any(|u| u == &g.url)
+            })
             .map(|g| g.id);
         let provisional = existing.unwrap_or(p.next_group_id);
         (existing, provisional, p.next_profile_id)
     };
 
+    let mut urls = Vec::with_capacity(1 + src.fallback_urls.len());
+    urls.push(src.url.clone());
+    urls.extend(src.fallback_urls.iter().cloned());
+
     let app_prog = app.clone();
-    let result = import_text_or_url(
-        &src.url,
+    let result = import_from_url_candidates(
+        &urls,
         provisional_gid,
         start_id,
         use_smart,
@@ -417,7 +430,7 @@ pub async fn app_add_builtin(
             p.groups.push(ServerGroup {
                 id: new_id,
                 name: src.name.clone(),
-                url: src.url.clone(),
+                url: result.source_url.clone().unwrap_or_else(|| src.url.clone()),
                 updated_at: Utc::now().timestamp_millis(),
                 is_builtin: true,
                 source_id: Some(src.id.clone()),
@@ -440,7 +453,14 @@ pub async fn app_add_builtin(
             p.next_profile_id += 1;
             p.profiles.push(prof);
         }
+        p.profiles.sort_by_key(|node| match node.latency {
+            Some(ms) if ms > 0 => (0, ms, node.id),
+            None => (1, 0, node.id),
+            Some(_) => (2, 0, node.id),
+        });
         if let Some(grp) = p.groups.iter_mut().find(|g| g.id == gid) {
+            grp.name = src.name.clone();
+            grp.url = result.source_url.clone().unwrap_or_else(|| src.url.clone());
             grp.updated_at = Utc::now().timestamp_millis();
             grp.smart_filtered = use_smart;
             grp.strict_tls = use_strict;
@@ -463,15 +483,16 @@ pub async fn app_test_latency(
     engine: State<'_, Arc<SharedEngine>>,
     group_id: Option<i64>,
     profile_ids: Option<Vec<i64>>,
+    prune_slow: Option<bool>,
 ) -> Result<FullSnapshot, String> {
     let singbox_bin = engine
         .paths
         .resolve_core_binary(CoreKind::SingBox)
         .ok_or_else(|| "sing-box.exe not found in runtime/core/. Run setup.ps1.".to_string())?;
 
-    let targets: Vec<ServerProfile> = {
+    let (targets, fast_limit_on) = {
         let p = engine.persisted.lock().await;
-        if let Some(ids) = profile_ids.filter(|v| !v.is_empty()) {
+        let list: Vec<ServerProfile> = if let Some(ids) = profile_ids.filter(|v| !v.is_empty()) {
             let id_set: HashSet<i64> = ids.into_iter().collect();
             p.profiles
                 .iter()
@@ -486,12 +507,15 @@ pub async fn app_test_latency(
                 .collect()
         } else {
             p.profiles.clone()
-        }
+        };
+        (list, p.preferences.smart_filter_default)
     };
 
     if targets.is_empty() {
         return Err("No servers selected for latency probe".into());
     }
+
+    let should_prune = prune_slow.unwrap_or_else(|| targets.len() > 1);
 
     let cancel = CancellationToken::new();
     {
@@ -522,6 +546,35 @@ pub async fn app_test_latency(
 
     let scan = res?;
 
+    let prune_ids: HashSet<i64> = if should_prune && !scan.cancelled {
+        scan.results
+            .iter()
+            .filter_map(|(&id, &ms)| {
+                if ms <= 0 || (fast_limit_on && ms > MAX_FAST_PING_MS) {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    if !prune_ids.is_empty() {
+        let running_pruned = {
+            let rt = engine.runtime.lock().await;
+            rt.status
+                .running_id
+                .map(|rid| prune_ids.contains(&rid))
+                .unwrap_or(false)
+        };
+        if running_pruned {
+            let _ = engine.disconnect_inner().await;
+        }
+    }
+
+    let mut summary: Option<String> = None;
     {
         let mut p = engine.persisted.lock().await;
         for node in &mut p.profiles {
@@ -529,10 +582,52 @@ pub async fn app_test_latency(
                 node.latency = Some(ms);
             }
         }
+        if !prune_ids.is_empty() {
+            let before = p.profiles.len();
+            p.profiles.retain(|n| !prune_ids.contains(&n.id));
+            let removed = before.saturating_sub(p.profiles.len());
+            let kept_tested = scan.results.len().saturating_sub(prune_ids.len());
+            let cap_note = if fast_limit_on {
+                format!(" (≤ {MAX_FAST_PING_MS} ms)")
+            } else {
+                String::new()
+            };
+            summary = Some(format!(
+                "Ping all: {kept_tested} kept{cap_note}, {removed} slow/offline removed"
+            ));
+            push_log(
+                &engine.logs,
+                format!("Ping all cleanup: {kept_tested} kept{cap_note}, {removed} slow/offline removed"),
+            );
+        } else if should_prune && !scan.cancelled {
+            let kept_tested = scan.results.len();
+            let cap_note = if fast_limit_on {
+                format!(" (≤ {MAX_FAST_PING_MS} ms)")
+            } else {
+                String::new()
+            };
+            summary = Some(format!(
+                "Ping all: all {kept_tested} server(s) passed{cap_note}"
+            ));
+        }
+
+        p.profiles.sort_by_key(|node| match node.latency {
+            Some(ms) if ms > 0 => (0, ms, node.id),
+            None => (1, 0, node.id),
+            Some(_) => (2, 0, node.id),
+        });
+
+        if let Some(sel) = p.selected_profile_id {
+            if !p.profiles.iter().any(|n| n.id == sel) {
+                p.selected_profile_id = p.profiles.first().map(|n| n.id);
+            }
+        } else {
+            p.selected_profile_id = p.profiles.first().map(|n| n.id);
+        }
     }
     engine.persist_now().await;
 
-    let snap = engine.build_snapshot(None).await;
+    let snap = engine.build_snapshot(summary).await;
     let _ = app.emit("app:state-changed", &snap);
     Ok(snap)
 }

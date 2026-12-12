@@ -106,6 +106,8 @@ pub struct BuiltinSource {
     pub name: String,
     pub desc: String,
     pub url: String,
+    #[serde(default, skip_serializing)]
+    pub fallback_urls: Vec<String>,
     pub tier: String,
 }
 

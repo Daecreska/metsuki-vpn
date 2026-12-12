@@ -122,7 +122,7 @@ where
                 }
                 let delay = tokio::select! {
                     _ = tok.cancelled() => return (pid, None),
-                    res = clash_test_delay(&cli, clash_port, &sec, &tag, DELAY_TEST_URL, 3500) => res
+                    res = clash_test_delay(&cli, clash_port, &sec, &tag, DELAY_TEST_URL, 1500) => res
                 };
                 match delay {
                     Ok(ms) if ms > 0 => (pid, Some(ms)),

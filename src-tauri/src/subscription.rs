@@ -1,6 +1,6 @@
 use crate::parser::{
     into_server_profile, is_blocked_host, is_blocked_ip, parse_subscription_payload,
-    smart_filter_nodes,
+    smart_filter_nodes, MAX_FAST_PING_MS,
 };
 use crate::types::{LatencyProgressEvent, ServerProfile};
 use reqwest::redirect::Policy;
@@ -108,6 +108,28 @@ pub async fn fetch_subscription_text(raw_url: &str) -> Result<String, String> {
     Err("Too many HTTP redirects while downloading subscription".into())
 }
 
+pub async fn fetch_subscription_with_fallbacks(urls: &[String]) -> Result<(String, String), String> {
+    let mut last_err = "No pool URLs configured".to_string();
+    for raw in urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match fetch_subscription_text(trimmed).await {
+            Ok(text) if !text.trim().is_empty() => {
+                return Ok((text, trimmed.to_string()));
+            }
+            Ok(_) => {
+                last_err = "Pool returned an empty response".to_string();
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
 pub struct ImportOutput {
     pub profiles: Vec<ServerProfile>,
     pub raw_count: usize,
@@ -115,11 +137,110 @@ pub struct ImportOutput {
     pub summary: String,
 }
 
+fn emit_import_progress<F>(on_progress: &mut F, scanning: bool, done: usize, online: usize, label: String)
+where
+    F: FnMut(LatencyProgressEvent),
+{
+    on_progress(LatencyProgressEvent {
+        kind: "importing".into(),
+        scanning,
+        single: false,
+        cancelled: false,
+        total: 100,
+        done,
+        online_count: online,
+        label,
+        active_ids: Vec::new(),
+        target_ids: Vec::new(),
+        delta_completed: HashMap::new(),
+    });
+}
+
+async fn process_import_payload<F>(
+    payload: &str,
+    source_url: Option<String>,
+    group_id: i64,
+    start_id: i64,
+    fast_filter: bool,
+    strict_tls: bool,
+    mut on_progress: F,
+) -> Result<ImportOutput, String>
+where
+    F: FnMut(LatencyProgressEvent),
+{
+    emit_import_progress(
+        &mut on_progress,
+        true,
+        45,
+        0,
+        "Parsing protocols & cleaning names...".into(),
+    );
+
+    let parsed = parse_subscription_payload(payload);
+    if parsed.is_empty() {
+        emit_import_progress(&mut on_progress, false, 100, 0, String::new());
+        return Err(
+            "No supported proxy nodes found (VLESS, VMess, Trojan, SS, Hysteria2, TUIC, Clash YAML, or sing-box JSON)"
+                .into(),
+        );
+    }
+
+    if fast_filter {
+        emit_import_progress(
+            &mut on_progress,
+            true,
+            70,
+            0,
+            format!(
+                "Fast Filter (≤ {} ms): probing {} candidates...",
+                MAX_FAST_PING_MS,
+                parsed.len()
+            ),
+        );
+    }
+
+    let (filtered, raw_count) = smart_filter_nodes(parsed, fast_filter, strict_tls).await;
+
+    if fast_filter && raw_count > 0 && filtered.is_empty() {
+        emit_import_progress(&mut on_progress, false, 100, 0, String::new());
+        return Err(format!(
+            "No servers responded with ping ≤ {MAX_FAST_PING_MS} ms (checked {raw_count} nodes). Uncheck 'Fast Filter (Ping ≤ 150 ms)' in Server Pools to import without the 150 ms cap."
+        ));
+    }
+
+    let mut profiles = Vec::with_capacity(filtered.len());
+    let mut next_id = start_id;
+    for (node, tcp_ms) in filtered {
+        profiles.push(into_server_profile(next_id, group_id, node, tcp_ms));
+        next_id += 1;
+    }
+
+    emit_import_progress(&mut on_progress, false, 100, profiles.len(), String::new());
+
+    let summary = if fast_filter {
+        format!(
+            "Imported {} fast server(s) (≤ {} ms) from {} raw nodes",
+            profiles.len(),
+            MAX_FAST_PING_MS,
+            raw_count
+        )
+    } else {
+        format!("Imported {} server(s)", profiles.len())
+    };
+
+    Ok(ImportOutput {
+        profiles,
+        raw_count,
+        source_url,
+        summary,
+    })
+}
+
 pub async fn import_text_or_url<F>(
     input: &str,
     group_id: i64,
     start_id: i64,
-    smart_filter: bool,
+    fast_filter: bool,
     strict_tls: bool,
     mut on_progress: F,
 ) -> Result<ImportOutput, String>
@@ -136,97 +257,71 @@ where
         && !trimmed.contains(' ');
 
     let (payload, source_url) = if is_http_url {
-        on_progress(LatencyProgressEvent {
-            kind: "importing".into(),
-            scanning: true,
-            single: false,
-            cancelled: false,
-            total: 100,
-            done: 15,
-            online_count: 0,
-            label: "Downloading subscription securely...".into(),
-            active_ids: Vec::new(),
-            target_ids: Vec::new(),
-            delta_completed: HashMap::new(),
-        });
-        let text = fetch_subscription_text(trimmed).await?;
+        emit_import_progress(
+            &mut on_progress,
+            true,
+            15,
+            0,
+            "Downloading subscription securely...".into(),
+        );
+        let text = match fetch_subscription_text(trimmed).await {
+            Ok(t) => t,
+            Err(e) => {
+                emit_import_progress(&mut on_progress, false, 100, 0, String::new());
+                return Err(e);
+            }
+        };
         (text, Some(trimmed.to_string()))
     } else {
         (trimmed.to_string(), None)
     };
 
-    on_progress(LatencyProgressEvent {
-        kind: "importing".into(),
-        scanning: true,
-        single: false,
-        cancelled: false,
-        total: 100,
-        done: 45,
-        online_count: 0,
-        label: "Parsing protocols & deduplicating...".into(),
-        active_ids: Vec::new(),
-        target_ids: Vec::new(),
-        delta_completed: HashMap::new(),
-    });
+    process_import_payload(
+        &payload,
+        source_url,
+        group_id,
+        start_id,
+        fast_filter,
+        strict_tls,
+        on_progress,
+    )
+    .await
+}
 
-    let parsed = parse_subscription_payload(&payload);
-    if parsed.is_empty() {
-        return Err("No supported proxy nodes found (VLESS, VMess, Trojan, SS, Hysteria2, TUIC, Clash YAML, or sing-box JSON)".into());
-    }
-
-    if smart_filter && parsed.len() > 24 {
-        on_progress(LatencyProgressEvent {
-            kind: "importing".into(),
-            scanning: true,
-            single: false,
-            cancelled: false,
-            total: 100,
-            done: 70,
-            online_count: 0,
-            label: format!("Smart Filter: TCP-probing {} candidates...", parsed.len()),
-            active_ids: Vec::new(),
-            target_ids: Vec::new(),
-            delta_completed: HashMap::new(),
-        });
-    }
-
-    let (filtered, raw_count) = smart_filter_nodes(parsed, smart_filter, strict_tls).await;
-
-    let mut profiles = Vec::with_capacity(filtered.len());
-    let mut next_id = start_id;
-    for (node, tcp_ms) in filtered {
-        profiles.push(into_server_profile(next_id, group_id, node, tcp_ms));
-        next_id += 1;
-    }
-
-    on_progress(LatencyProgressEvent {
-        kind: "importing".into(),
-        scanning: false,
-        single: false,
-        cancelled: false,
-        total: 100,
-        done: 100,
-        online_count: profiles.len(),
-        label: String::new(),
-        active_ids: Vec::new(),
-        target_ids: Vec::new(),
-        delta_completed: HashMap::new(),
-    });
-
-    let summary = if smart_filter && raw_count > profiles.len() {
-        format!(
-            "Imported {} fast AI-ready servers (Smart Filter from {} raw nodes)",
-            profiles.len(),
-            raw_count
-        )
-    } else {
-        format!("Imported {} server(s)", profiles.len())
+pub async fn import_from_url_candidates<F>(
+    urls: &[String],
+    group_id: i64,
+    start_id: i64,
+    fast_filter: bool,
+    strict_tls: bool,
+    mut on_progress: F,
+) -> Result<ImportOutput, String>
+where
+    F: FnMut(LatencyProgressEvent),
+{
+    emit_import_progress(
+        &mut on_progress,
+        true,
+        15,
+        0,
+        "Downloading server pool...".into(),
+    );
+    let (payload, winning_url) = match fetch_subscription_with_fallbacks(urls).await {
+        Ok(res) => res,
+        Err(e) => {
+            emit_import_progress(&mut on_progress, false, 100, 0, String::new());
+            return Err(e);
+        }
     };
 
-    Ok(ImportOutput {
-        profiles,
-        raw_count,
-        source_url,
-        summary,
-    })
+    process_import_payload(
+        &payload,
+        Some(winning_url),
+        group_id,
+        start_id,
+        fast_filter,
+        strict_tls,
+        on_progress,
+    )
+    .await
 }

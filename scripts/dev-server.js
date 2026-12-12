@@ -27,34 +27,97 @@ const MIME = {
 
 const BUILTIN_SOURCES = [
   {
-    id: 'pool-1',
-    name: 'Pool #1',
-    desc: 'VLESS & Reality server pool',
-    url: 'https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt',
+    id: 'fast-top100',
+    name: 'Fast Top 100 (15m)',
+    desc: '100 fastest 3x HTTP-verified relays (15m refresh)',
+    url: 'https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/top100.txt',
+    fallbackUrls: [
+      'https://cdn.jsdelivr.net/gh/0xRadikal/Free-v2ray-Configs@main/top100.txt',
+    ],
     tier: 'public',
   },
   {
-    id: 'pool-2',
-    name: 'Pool #2',
-    desc: 'Multi-protocol mixed server pool',
-    url: 'https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt',
+    id: 'low-latency',
+    name: 'Low-Latency <800ms (15m)',
+    desc: 'Fast verified multi-protocol relays (15m refresh)',
+    url: 'https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/fast/configs.txt',
+    fallbackUrls: [
+      'https://cdn.jsdelivr.net/gh/0xRadikal/Free-v2ray-Configs@main/fast/configs.txt',
+    ],
     tier: 'public',
   },
   {
-    id: 'pool-3',
-    name: 'Pool #3',
-    desc: 'High-availability global server pool',
-    url: 'https://raw.githubusercontent.com/matinGhanbari/v2ray-configs/main/subscriptions/v2ray/super-sub.txt',
+    id: 'secure-tls',
+    name: 'Secure TLS (15m)',
+    desc: 'Verified Reality & TLS encrypted nodes (15m refresh)',
+    url: 'https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/secure/configs.txt',
+    fallbackUrls: [
+      'https://cdn.jsdelivr.net/gh/0xRadikal/Free-v2ray-Configs@main/secure/configs.txt',
+    ],
     tier: 'public',
   },
   {
-    id: 'pool-4',
-    name: 'Pool #4',
-    desc: 'Trojan & TLS server pool',
-    url: 'https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt',
+    id: 'verified-top100',
+    name: 'Verified Top 100 (1h)',
+    desc: 'Top 100 core-checked global relays (hourly)',
+    url: 'https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/main_top100_checked.txt',
+    fallbackUrls: [
+      'https://cdn.jsdelivr.net/gh/sakha1370/OpenRay@main/output/main_top100_checked.txt',
+    ],
+    tier: 'public',
+  },
+  {
+    id: 'global-valid',
+    name: 'Global Valid (1h)',
+    desc: 'Full validated multi-region global pool (hourly)',
+    url: 'https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/all_valid_proxies.txt',
+    fallbackUrls: [
+      'https://cdn.jsdelivr.net/gh/sakha1370/OpenRay@main/output/all_valid_proxies.txt',
+    ],
+    tier: 'public',
+  },
+  {
+    id: 'vless-reality',
+    name: 'VLESS & Reality Pool',
+    desc: 'Core-validated VLESS & Reality nodes',
+    url: 'https://raw.githubusercontent.com/Delta-Kronecker/V2ray-Config/refs/heads/main/config/protocols/vless.txt',
+    fallbackUrls: [
+      'https://raw.githubusercontent.com/Delta-Kronecker/V2ray-Config/refs/heads/main/config/all_configs.txt',
+      'https://cdn.jsdelivr.net/gh/Delta-Kronecker/V2ray-Config@main/config/protocols/vless.txt',
+      'https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/protocols/vless.txt',
+      'https://cdn.jsdelivr.net/gh/0xRadikal/Free-v2ray-Configs@main/protocols/vless.txt',
+      'https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/kind/vless.txt',
+    ],
+    tier: 'public',
+  },
+  {
+    id: 'ru-mix',
+    name: 'RU Resilient Mix (SS+All)',
+    desc: 'Resilient multi-protocol mix for strict networks',
+    url: 'https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_SS%2BAll_RUS.txt',
+    fallbackUrls: [
+      'https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_SS%2BAll_RUS.txt',
+      'https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_SS%2BAll_RUS.txt',
+    ],
+    tier: 'public',
+  },
+  {
+    id: 'ru-vless',
+    name: 'RU Blacklist VLESS',
+    desc: 'Full VLESS list optimized for strict networks',
+    url: 'https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt',
+    fallbackUrls: [
+      'https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS.txt',
+      'https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS.txt',
+    ],
     tier: 'public',
   },
 ];
+
+const MAX_FAST_PING_MS = 150;
+const FAST_PROBE_TIMEOUT_MS = 400;
+const SMART_FILTER_KEEP = 200;
+const SMART_FILTER_PROBE_POOL = 800;
 
 const state = {
   nextProfileId: 5,
@@ -254,7 +317,7 @@ function buildSnapshot(importSummary = null) {
     preferences: state.preferences,
     groups: state.groups,
     profiles: state.profiles,
-    builtinSources: BUILTIN_SOURCES,
+    builtinSources: BUILTIN_SOURCES.map(({ fallbackUrls, ...rest }) => rest),
     smartSubs,
     selectedProfileId: state.selectedProfileId,
   };
@@ -298,64 +361,641 @@ function sendJson(res, status, obj) {
   res.end(body);
 }
 
-function parseSimpleUris(text, groupId) {
-  const lines = String(text || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  const created = [];
-  for (const line of lines) {
-    const m = line.match(/^(vless|vmess|trojan|ss|hy2|hysteria2|tuic):\/\//i);
-    if (!m) continue;
-    const proto = m[1].toUpperCase().replace('HYSTERIA2', 'HY2');
-    let host = 'relay.example.net';
-    let port = 443;
-    let name = `${proto} Relay`;
+const COUNTRY_PATTERNS = [
+  ['DE', ['🇩🇪'], /\b(?:DE|GER)\b/, /german|frankfurt|berlin|munich|falkenstein|nuremberg|hetzner/i],
+  ['NL', ['🇳🇱'], /\b(?:NL|NLD)\b/, /nether|holland|amster|haarlem|rotterdam/i],
+  ['PL', ['🇵🇱'], /\b(?:PL|POL)\b/, /poland|warsaw|gdansk|krakow|wroclaw/i],
+  ['FI', ['🇫🇮'], /\b(?:FI|FIN)\b/, /finland|helsinki|espoo|tampere/i],
+  ['LT', ['🇱🇹'], /\b(?:LT|LTU)\b/, /lithuania|vilnius|kaunas/i],
+  ['LV', ['🇱🇻'], /\b(?:LV|LVA)\b/, /latvia|riga/i],
+  ['EE', ['🇪🇪'], /\b(?:EE|EST)\b/, /estonia|tallinn/i],
+  ['SE', ['🇸🇪'], /\b(?:SE|SWE)\b/, /sweden|stockholm|malmo/i],
+  ['GB', ['🇬🇧'], /\b(?:GB|UK|GBR)\b/, /united.?kingdom|britain|england|london|manchester/i],
+  ['FR', ['🇫🇷'], /\b(?:FR|FRA)\b/, /france|paris|marseille|strasbourg|roubaix/i],
+  ['CH', ['🇨🇭'], /\b(?:CH|CHE)\b/, /switz|zurich|geneva|basel/i],
+  ['US', ['🇺🇸'], /\b(?:US|USA)\b/, /united.?states|america|new.?york|ashburn|dallas|los.?angeles|miami|seattle|chicago|atlanta|silicon|virginia|phoenix/i],
+  ['CA', ['🇨🇦'], /\b(?:CA|CAN)\b/, /canada|toronto|montreal|vancouver/i],
+  ['CZ', ['🇨🇿'], /\b(?:CZ|CZE)\b/, /czech|prague|praha/i],
+  ['AT', ['🇦🇹'], /\b(?:AT|AUT)\b/, /austria|vienna|wien/i],
+  ['NO', ['🇳🇴'], /\b(?:NO|NOR)\b/, /norway|oslo/i],
+  ['DK', ['🇩🇰'], /\b(?:DK|DNK)\b/, /denmark|copenhagen/i],
+  ['BE', ['🇧🇪'], /\b(?:BE|BEL)\b/, /belgium|brussels/i],
+  ['IE', ['🇮🇪'], /\b(?:IE|IRL)\b/, /ireland|dublin/i],
+  ['ES', ['🇪🇸'], /\b(?:ES|ESP)\b/, /spain|madrid|barcelona/i],
+  ['IT', ['🇮🇹'], /\b(?:IT|ITA)\b/, /italy|milan|rome|turin/i],
+  ['PT', ['🇵🇹'], /\b(?:PT|PRT)\b/, /portugal|lisbon/i],
+  ['SG', ['🇸🇬'], /\b(?:SG|SGP)\b/, /singapore/i],
+  ['JP', ['🇯🇵'], /\b(?:JP|JPN)\b/, /japan|tokyo|osaka/i],
+  ['KR', ['🇰🇷'], /\b(?:KR|KOR)\b/, /korea|seoul/i],
+  ['AU', ['🇦🇺'], /\b(?:AU|AUS)\b/, /australia|sydney|melbourne/i],
+  ['UA', ['🇺🇦'], /\b(?:UA|UKR)\b/, /ukraine|kyiv|kiev/i],
+  ['TR', ['🇹🇷'], /\b(?:TR|TUR)\b/, /turkey|turkiye|istanbul/i],
+  ['AE', ['🇦🇪'], /\b(?:AE|UAE)\b/, /dubai|emirates/i],
+  ['KZ', ['🇰🇿'], /\b(?:KZ|KAZ)\b/, /kazakh|almaty|astana/i],
+  ['RU', ['🇷🇺'], /(?:^|[\[\(【|•·_\-])(?:RU|RUS)(?:[\]\)】|•·_\-\d]|$)/i, /russia|moscow|moskva|petersburg/i],
+];
+
+const BLOCKED_AI_COUNTRIES = new Set(['RU', 'BY', 'CN', 'HK', 'MO', 'IR', 'KP', 'SY', 'CU', 'VE']);
+const SPAM_STRIP_RE = /https?:\/\/\S+|t\.me\/\S+|@\S+|[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+|\[(?:openray|bl|raydikalx|delta|igareck|rus)\]|\b(?:openray|raydikalx|0xradikal|delta-kronecker|igareck|black_vless_rus|black_ss\+all_rus|telegram|channel)\b/gi;
+const CODE_TAG_ONLY_RE = /^(?:[a-z]{2}(?:[-_\s]*\d+)?|[0-9a-f]{4,10}|\d+)$/i;
+
+function safeDecode(raw) {
+  if (!raw) return '';
+  try {
+    return decodeURIComponent(String(raw).replace(/\+/g, ' '));
+  } catch (_) {
+    return String(raw);
+  }
+}
+
+function decodeBase64Loose(str) {
+  const clean = String(str || '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (clean.length < 4) return null;
+  const padded = clean + '='.repeat((4 - (clean.length % 4)) % 4);
+  try {
+    return Buffer.from(padded, 'base64').toString('utf8');
+  } catch (_) {
+    return null;
+  }
+}
+
+function detectCountryFromLabel(label, host) {
+  const raw = String(label || '');
+  for (const [cc, flags] of COUNTRY_PATTERNS) {
+    if (flags.some(f => raw.includes(f))) return cc;
+  }
+  const scrubbed = raw.replace(SPAM_STRIP_RE, ' ');
+  for (const [cc, , , wordRe] of COUNTRY_PATTERNS) {
+    if (wordRe.test(scrubbed)) return cc;
+  }
+  for (const [cc, , codeRe] of COUNTRY_PATTERNS) {
+    if (codeRe.test(scrubbed)) return cc;
+  }
+  const h = String(host || '').toLowerCase();
+  const tld = h.match(/\.(de|nl|pl|fi|ee|lv|lt|se|fr|ch|cz|at|no|dk|be|ie|es|it|pt|sg|jp|kr|au|ua|tr|ae|kz|ru)$/);
+  return tld ? tld[1].toUpperCase() : 'WW';
+}
+
+function cleanNameAndCountry(rawName, proto, host) {
+  const decoded = safeDecode(rawName).replace(/[\r\n\t]+/g, ' ').trim();
+  const country = detectCountryFromLabel(decoded, host);
+  let cleaned = decoded
+    .replace(SPAM_STRIP_RE, ' ')
+    .replace(/[^A-Za-z0-9\u0400-\u04FF\u00C0-\u024F ,._:/()'\-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (country !== 'WW') {
+    const low = cleaned.toLowerCase();
+    const cLow = country.toLowerCase();
+    if (low.startsWith(`${cLow} `) || low.startsWith(`${cLow}-`)) {
+      cleaned = cleaned.slice(2).replace(/^[\s\-:·|]+/, '').trim();
+    }
+  }
+  const alnumCount = (cleaned.match(/[A-Za-z0-9\u0400-\u04FF]/g) || []).length;
+  const isJunk = alnumCount < 2 || CODE_TAG_ONLY_RE.test(cleaned);
+  let name;
+  if (isJunk) {
+    name = country !== 'WW' ? `[${country}] ${proto} · ${host}` : `${proto} · ${host}`;
+  } else {
+    const shortLabel = cleaned.slice(0, 52);
+    name = country !== 'WW' ? `[${country}] ${proto} · ${shortLabel}` : `${proto} · ${shortLabel}`;
+  }
+  return { name, country };
+}
+
+function parseUrlLoose(uri) {
+  try {
+    return new URL(uri);
+  } catch (_) {
+    const hashIdx = uri.indexOf('#');
+    const head = (hashIdx >= 0 ? uri.slice(0, hashIdx) : uri).replace(/ /g, '%20');
+    const frag = hashIdx >= 0 ? uri.slice(hashIdx) : '';
     try {
-      const normalized = line.replace(/^(vless|trojan|hy2|hysteria2|tuic):\/\//i, 'https://');
-      const u = new URL(normalized);
-      if (u.hostname) host = u.hostname;
-      if (u.port) port = Number(u.port) || 443;
-      if (u.hash && u.hash.length > 1) name = decodeURIComponent(u.hash.slice(1)).slice(0, 80);
-      else name = `${proto} ${host}:${port}`;
-    } catch (_) {}
-    created.push({
-      id: state.nextProfileId++,
-      groupId,
+      return new URL(head + frag);
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+function isSupportedSsMethod(method) {
+  const m = String(method || '').toLowerCase();
+  return (
+    m.startsWith('2022-blake3-') ||
+    ['aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305', 'xchacha20-ietf-poly1305', 'none', 'plain'].includes(m)
+  );
+}
+
+function makeNodeObj({ name, country, type, address, port, sni, insecure, dedupKey }) {
+  return {
+    name,
+    country,
+    type,
+    address,
+    port,
+    sni: sni || address,
+    insecure: Boolean(insecure),
+    dedupKey,
+  };
+}
+
+function parseSingleUri(rawLine) {
+  const line = String(rawLine || '').trim();
+  if (!line || line.startsWith('#')) return null;
+
+  if (/^vmess:\/\//i.test(line)) {
+    let body = line.slice(8).trim();
+    let frag = null;
+    const hIdx = body.indexOf('#');
+    if (hIdx >= 0) {
+      frag = body.slice(hIdx + 1);
+      body = body.slice(0, hIdx);
+    }
+    const qIdx = body.indexOf('?');
+    if (qIdx >= 0) {
+      body = body.slice(0, qIdx);
+    }
+    const decoded = decodeBase64Loose(body);
+    if (decoded) {
+      try {
+        const obj = JSON.parse(decoded);
+        const host = String(obj.add || '').trim();
+        const port = Number(obj.port) || 0;
+        const uuid = String(obj.id || '').trim();
+        if (!host || port <= 0 || !uuid) return null;
+        const sni = String(obj.sni || obj.host || host).trim();
+        const { name, country } = cleanNameAndCountry(obj.ps || frag || '', 'VMESS', host);
+        return makeNodeObj({
+          name,
+          country,
+          type: 'VMESS',
+          address: host,
+          port,
+          sni,
+          insecure: false,
+          dedupKey: `vmess|${host.toLowerCase()}|${port}|${uuid}`,
+        });
+      } catch (_) {}
+    }
+    const u = parseUrlLoose(line);
+    if (!u || !u.hostname) return null;
+    const port = Number(u.port) || 443;
+    const uuid = safeDecode(u.username);
+    if (!uuid) return null;
+    const sni = u.searchParams.get('sni') || u.searchParams.get('host') || u.hostname;
+    const { name, country } = cleanNameAndCountry(u.hash ? u.hash.slice(1) : '', 'VMESS', u.hostname);
+    return makeNodeObj({
       name,
-      type: proto === 'VLESS' && line.includes('security=reality') ? 'VLESS-REALITY' : proto,
+      country,
+      type: 'VMESS',
+      address: u.hostname,
+      port,
+      sni,
+      insecure: u.searchParams.get('allowInsecure') === '1' || u.searchParams.get('insecure') === '1',
+      dedupKey: `vmess|${u.hostname.toLowerCase()}|${port}|${uuid}`,
+    });
+  }
+
+  if (/^vless:\/\//i.test(line)) {
+    const u = parseUrlLoose(line);
+    if (!u || !u.hostname) return null;
+    const port = Number(u.port) || 443;
+    const uuid = safeDecode(u.username);
+    if (!uuid) return null;
+    const enc = (u.searchParams.get('encryption') || 'none').toLowerCase();
+    if (enc && enc !== 'none') return null;
+    const sec = (u.searchParams.get('security') || '').toLowerCase();
+    const proto = sec === 'reality' ? 'VLESS-REALITY' : 'VLESS';
+    const sni = u.searchParams.get('sni') || u.searchParams.get('host') || u.hostname;
+    const insecure = u.searchParams.get('allowInsecure') === '1' || u.searchParams.get('insecure') === '1';
+    const { name, country } = cleanNameAndCountry(u.hash ? u.hash.slice(1) : '', proto, u.hostname);
+    return makeNodeObj({
+      name,
+      country,
+      type: proto,
+      address: u.hostname,
+      port,
+      sni,
+      insecure,
+      dedupKey: `vless|${u.hostname.toLowerCase()}|${port}|${uuid}`,
+    });
+  }
+
+  if (/^trojan:\/\//i.test(line)) {
+    const u = parseUrlLoose(line);
+    if (!u || !u.hostname) return null;
+    const port = Number(u.port) || 443;
+    const password = safeDecode(u.username);
+    if (!password) return null;
+    const sni = u.searchParams.get('sni') || u.searchParams.get('peer') || u.hostname;
+    const insecure = u.searchParams.get('allowInsecure') === '1' || u.searchParams.get('insecure') === '1';
+    const { name, country } = cleanNameAndCountry(u.hash ? u.hash.slice(1) : '', 'TROJAN', u.hostname);
+    return makeNodeObj({
+      name,
+      country,
+      type: 'TROJAN',
+      address: u.hostname,
+      port,
+      sni,
+      insecure,
+      dedupKey: `trojan|${u.hostname.toLowerCase()}|${port}|${password}`,
+    });
+  }
+
+  if (/^ss:\/\//i.test(line)) {
+    let rest = line.slice(5).trim();
+    let tag = '';
+    const hIdx = rest.indexOf('#');
+    if (hIdx >= 0) {
+      tag = rest.slice(hIdx + 1);
+      rest = rest.slice(0, hIdx);
+    }
+    const qIdx = rest.indexOf('?');
+    if (qIdx >= 0) rest = rest.slice(0, qIdx);
+    let method = '';
+    let password = '';
+    let hostPort = '';
+    if (rest.includes('@')) {
+      const atIdx = rest.lastIndexOf('@');
+      let userinfo = safeDecode(rest.slice(0, atIdx));
+      hostPort = rest.slice(atIdx + 1).replace(/\/+$/, '');
+      if (!userinfo.includes(':')) {
+        userinfo = decodeBase64Loose(userinfo) || '';
+      }
+      const cIdx = userinfo.indexOf(':');
+      if (cIdx < 0) return null;
+      method = userinfo.slice(0, cIdx).trim();
+      password = userinfo.slice(cIdx + 1);
+    } else {
+      const decoded = decodeBase64Loose(rest.replace(/\/+$/, ''));
+      if (!decoded || !decoded.includes('@')) return null;
+      const atIdx = decoded.lastIndexOf('@');
+      const userinfo = decoded.slice(0, atIdx);
+      hostPort = decoded.slice(atIdx + 1).replace(/\/+$/, '');
+      const cIdx = userinfo.indexOf(':');
+      if (cIdx < 0) return null;
+      method = userinfo.slice(0, cIdx).trim();
+      password = userinfo.slice(cIdx + 1);
+    }
+    if (!isSupportedSsMethod(method)) return null;
+    const colonIdx = hostPort.lastIndexOf(':');
+    if (colonIdx <= 0) return null;
+    const host = hostPort.slice(0, colonIdx).replace(/^\[|\]$/g, '');
+    const port = Number(hostPort.slice(colonIdx + 1)) || 0;
+    if (!host || port <= 0 || !password) return null;
+    const { name, country } = cleanNameAndCountry(tag, 'SS', host);
+    return makeNodeObj({
+      name,
+      country,
+      type: 'SS',
       address: host,
       port,
       sni: host,
-      insecure: line.includes('insecure=1') || line.includes('allowInsecure=1'),
-      country: 'WW',
-      countryVerified: false,
-      latency: null,
-      downloadBps: 0,
-      uploadBps: 0,
-      ipOut: '',
-      asn: '',
-      aiStatus: 'unknown',
-      aiTrustScore: null,
-      aiCheckedAt: null,
-      quarantined: false,
-      addedAt: Date.now(),
+      insecure: false,
+      dedupKey: `ss|${host.toLowerCase()}|${port}|${method}`,
     });
   }
-  return created;
+
+  if (/^(?:hy2|hysteria2):\/\//i.test(line)) {
+    const u = parseUrlLoose(line.replace(/^(?:hy2|hysteria2):\/\//i, 'https://'));
+    if (!u || !u.hostname) return null;
+    const port = Number(u.port) || 443;
+    const password = safeDecode(u.username);
+    if (!password) return null;
+    const sni = u.searchParams.get('sni') || u.hostname;
+    const insecure = u.searchParams.get('insecure') === '1' || u.searchParams.get('allowInsecure') === '1';
+    const { name, country } = cleanNameAndCountry(u.hash ? u.hash.slice(1) : '', 'HY2', u.hostname);
+    return makeNodeObj({
+      name,
+      country,
+      type: 'HY2',
+      address: u.hostname,
+      port,
+      sni,
+      insecure,
+      dedupKey: `hy2|${u.hostname.toLowerCase()}|${port}|${password}`,
+    });
+  }
+
+  if (/^tuic:\/\//i.test(line)) {
+    const u = parseUrlLoose(line.replace(/^tuic:\/\//i, 'https://'));
+    if (!u || !u.hostname) return null;
+    const port = Number(u.port) || 443;
+    const uuid = safeDecode(u.username);
+    if (!uuid) return null;
+    const sni = u.searchParams.get('sni') || u.hostname;
+    const insecure = u.searchParams.get('allow_insecure') === '1' || u.searchParams.get('insecure') === '1';
+    const { name, country } = cleanNameAndCountry(u.hash ? u.hash.slice(1) : '', 'TUIC', u.hostname);
+    return makeNodeObj({
+      name,
+      country,
+      type: 'TUIC',
+      address: u.hostname,
+      port,
+      sni,
+      insecure,
+      dedupKey: `tuic|${u.hostname.toLowerCase()}|${port}|${uuid}`,
+    });
+  }
+
+  return null;
 }
 
-function fetchText(urlStr) {
+function parseSingboxJsonOutbounds(text) {
+  try {
+    const doc = JSON.parse(text);
+    const outbounds = Array.isArray(doc.outbounds) ? doc.outbounds : (Array.isArray(doc) ? doc : []);
+    const out = [];
+    for (const ob of outbounds) {
+      if (!ob || typeof ob !== 'object') continue;
+      const typ = String(ob.type || '').toLowerCase();
+      if (!['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria2', 'tuic'].includes(typ)) continue;
+      const host = String(ob.server || '').trim();
+      const port = Number(ob.server_port) || 0;
+      if (!host || port <= 0) continue;
+      if (typ === 'shadowsocks' && !isSupportedSsMethod(ob.method)) continue;
+      let proto = typ.toUpperCase().replace('SHADOWSOCKS', 'SS').replace('HYSTERIA2', 'HY2');
+      if (typ === 'vless' && ob.tls && ob.tls.reality && ob.tls.reality.enabled) {
+        proto = 'VLESS-REALITY';
+      }
+      const { name, country } = cleanNameAndCountry(ob.tag || '', proto, host);
+      out.push(makeNodeObj({
+        name,
+        country,
+        type: proto,
+        address: host,
+        port,
+        sni: (ob.tls && ob.tls.server_name) || host,
+        insecure: Boolean(ob.tls && ob.tls.insecure),
+        dedupKey: `${typ}|${host.toLowerCase()}|${port}|${ob.uuid || ob.password || ''}`,
+      }));
+    }
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+function parseClashYaml(text) {
+  const out = [];
+  const lines = String(text || '').split(/\r?\n/);
+  let inProxies = false;
+  let current = null;
+
+  const flushCurrent = () => {
+    if (!current) return;
+    const typ = String(current.type || '').toLowerCase();
+    const host = String(current.server || '').trim();
+    const port = Number(current.port) || 0;
+    if (host && port > 0 && ['vless', 'vmess', 'trojan', 'ss', 'hysteria2', 'tuic'].includes(typ)) {
+      if (typ === 'ss' && !isSupportedSsMethod(current.cipher || current.method)) {
+        current = null;
+        return;
+      }
+      let proto = typ.toUpperCase().replace('HYSTERIA2', 'HY2');
+      if (typ === 'vless' && current['reality-opts']) proto = 'VLESS-REALITY';
+      const { name, country } = cleanNameAndCountry(current.name || '', proto, host);
+      out.push(makeNodeObj({
+        name,
+        country,
+        type: proto,
+        address: host,
+        port,
+        sni: current.sni || current.servername || host,
+        insecure: Boolean(current['skip-cert-verify']),
+        dedupKey: `${typ}|${host.toLowerCase()}|${port}|${current.uuid || current.password || ''}`,
+      }));
+    }
+    current = null;
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^proxies\s*:/i.test(trimmed)) {
+      inProxies = true;
+      continue;
+    }
+    if (!inProxies) continue;
+    if (/^[A-Za-z0-9_-]+\s*:/.test(rawLine) && !rawLine.startsWith(' ') && !rawLine.startsWith('\t') && !trimmed.startsWith('-')) {
+      flushCurrent();
+      inProxies = false;
+      continue;
+    }
+    if (trimmed.startsWith('- {') && trimmed.endsWith('}')) {
+      flushCurrent();
+      const inner = trimmed.slice(3, -1);
+      const item = {};
+      for (const pair of inner.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)) {
+        const idx = pair.indexOf(':');
+        if (idx > 0) {
+          const k = pair.slice(0, idx).trim();
+          const v = pair.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+          item[k] = v === 'true' ? true : (v === 'false' ? false : v);
+        }
+      }
+      current = item;
+      flushCurrent();
+      continue;
+    }
+    if (trimmed.startsWith('- ')) {
+      flushCurrent();
+      current = {};
+      const rest = trimmed.slice(2).trim();
+      const idx = rest.indexOf(':');
+      if (idx > 0) {
+        current[rest.slice(0, idx).trim()] = rest.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+      }
+      continue;
+    }
+    if (current) {
+      const idx = trimmed.indexOf(':');
+      if (idx > 0) {
+        const k = trimmed.slice(0, idx).trim();
+        const v = trimmed.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+        current[k] = v === 'true' ? true : (v === 'false' ? false : v);
+      }
+    }
+  }
+  flushCurrent();
+  return out;
+}
+
+function parseSubscriptionPayload(raw) {
+  const trimmed = String(raw || '').replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return [];
+
+  const nonCommentBody = trimmed
+    .split(/\r?\n/)
+    .filter(l => !l.trim().startsWith('#'))
+    .join('\n')
+    .trim();
+
+  let parsed = [];
+  if (nonCommentBody.startsWith('{')) {
+    parsed = parseSingboxJsonOutbounds(nonCommentBody);
+  }
+  if (!parsed.length && /\bproxies\s*:/i.test(nonCommentBody)) {
+    parsed = parseClashYaml(nonCommentBody);
+  }
+  if (!parsed.length) {
+    let scanText = nonCommentBody;
+    if (!scanText.includes('://')) {
+      const dec = decodeBase64Loose(scanText);
+      if (dec) {
+        const decTrim = dec.replace(/^\uFEFF/, '').trim();
+        if (decTrim.startsWith('{')) parsed = parseSingboxJsonOutbounds(decTrim);
+        else if (/\bproxies\s*:/i.test(decTrim)) parsed = parseClashYaml(decTrim);
+        else if (decTrim.includes('://')) scanText = decTrim;
+      }
+    }
+    if (!parsed.length) {
+      for (const line of scanText.split(/\r?\n/)) {
+        const cand = line.trim().replace(/^-\s+/, '').trim();
+        const node = parseSingleUri(cand);
+        if (node) {
+          parsed.push(node);
+          if (parsed.length >= 4000) break;
+        }
+      }
+    }
+  }
+
+  const seen = new Set();
+  return parsed.filter(n => {
+    if (seen.has(n.dedupKey)) return false;
+    seen.add(n.dedupKey);
+    return true;
+  });
+}
+
+function nodePriorityScore(n) {
+  let score = ['DE', 'NL', 'FI', 'SE', 'CH', 'PL', 'FR', 'GB', 'US', 'CA', 'SG', 'JP'].includes(n.country) ? 20 : 0;
+  if (n.type === 'VLESS-REALITY') score += 36;
+  else if (n.type === 'VLESS') score += 26;
+  else if (n.type === 'HY2') score += 24;
+  else if (n.type === 'TUIC') score += 20;
+  else if (n.type === 'TROJAN') score += 18;
+  else if (n.type === 'SS') score += 12;
+  else if (n.type === 'VMESS') score += 8;
+  if (n.insecure) score -= 15;
+  return score;
+}
+
+function probeTcp(host, port, timeoutMs = FAST_PROBE_TIMEOUT_MS) {
+  return new Promise(resolve => {
+    const started = Date.now();
+    let settled = false;
+    const sock = net.connect({ host, port });
+    const done = ok => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      if (!ok) return resolve(null);
+      const ms = Math.max(1, Date.now() - started);
+      resolve(ms);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.on('connect', () => done(true));
+    sock.on('timeout', () => done(false));
+    sock.on('error', () => done(false));
+  });
+}
+
+async function runPoolConcurrent(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+async function fastFilterNodes(nodes, fastFilter, strictTls) {
+  const totalRaw = nodes.length;
+  let candidates = nodes.filter(n => !(strictTls && n.insecure));
+
+  if (!fastFilter || !candidates.length) {
+    return { kept: candidates.map(n => ({ node: n, ms: null })), totalRaw };
+  }
+
+  candidates.sort((a, b) => nodePriorityScore(b) - nodePriorityScore(a));
+  candidates = candidates.slice(0, SMART_FILTER_PROBE_POOL);
+
+  const probed = await runPoolConcurrent(candidates, 48, async node => {
+    const ms = await probeTcp(node.address, node.port, FAST_PROBE_TIMEOUT_MS);
+    if (ms !== null && ms <= MAX_FAST_PING_MS) {
+      return { node, ms };
+    }
+    return null;
+  });
+
+  const alive = probed
+    .filter(Boolean)
+    .sort((a, b) => (a.ms - b.ms) || (nodePriorityScore(b.node) - nodePriorityScore(a.node)))
+    .slice(0, SMART_FILTER_KEEP);
+
+  return { kept: alive, totalRaw };
+}
+
+function makeServerProfile(id, groupId, node, tcpMs) {
+  return {
+    id,
+    groupId,
+    name: node.name,
+    type: node.type,
+    address: node.address,
+    port: node.port,
+    sni: node.sni,
+    insecure: node.insecure,
+    country: node.country,
+    countryVerified: false,
+    latency: tcpMs,
+    downloadBps: 0,
+    uploadBps: 0,
+    ipOut: '',
+    asn: '',
+    aiStatus: 'unknown',
+    aiTrustScore: null,
+    aiCheckedAt: null,
+    quarantined: false,
+    addedAt: Date.now(),
+  };
+}
+
+function sortProfilesAscendingByLatency() {
+  state.profiles.sort((a, b) => {
+    const rank = p => {
+      if (typeof p.latency === 'number' && p.latency > 0) return [0, p.latency, p.id];
+      if (p.latency === null || p.latency === undefined) return [1, 0, p.id];
+      return [2, 0, p.id];
+    };
+    const ra = rank(a);
+    const rb = rank(b);
+    return (ra[0] - rb[0]) || (ra[1] - rb[1]) || (ra[2] - rb[2]);
+  });
+}
+
+function fetchText(urlStr, redirectsLeft = 4) {
   return new Promise((resolve, reject) => {
-    const req = https.get(urlStr, { timeout: 10000, headers: { 'User-Agent': 'Sutemi/2.0' } }, res => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        return fetchText(new URL(res.headers.location, urlStr).toString()).then(resolve, reject);
+    const mod = String(urlStr).startsWith('http://') ? http : https;
+    const req = mod.get(urlStr, { timeout: 14000, headers: { 'User-Agent': 'Sutemi/2.0' } }, res => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
+        return fetchText(new URL(res.headers.location, urlStr).toString(), redirectsLeft - 1).then(resolve, reject);
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
+        res.resume();
         return reject(new Error(`HTTP ${res.statusCode}`));
       }
       const chunks = [];
       let total = 0;
       res.on('data', c => {
         total += c.length;
-        if (total <= 4 * 1024 * 1024) chunks.push(c);
+        if (total <= 8 * 1024 * 1024) chunks.push(c);
       });
       res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     });
@@ -364,6 +1004,24 @@ function fetchText(urlStr) {
       req.destroy(new Error('Request timed out'));
     });
   });
+}
+
+async function fetchWithFallbacks(urls) {
+  let lastErr = new Error('No pool URLs configured');
+  for (const raw of urls) {
+    const u = String(raw || '').trim();
+    if (!u) continue;
+    try {
+      const text = await fetchText(u);
+      if (text && text.trim()) {
+        return { text, url: u };
+      }
+      lastErr = new Error('Pool returned an empty response');
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
 }
 
 async function runRealNetworkDoctorPreview() {
@@ -547,8 +1205,9 @@ async function handleApi(req, res, urlPath) {
       if (typeof body.blockIpv6 === 'boolean') state.preferences.leakGuard.blockIpv6 = body.blockIpv6;
       if (typeof body.blockAds === 'boolean') state.preferences.leakGuard.blockAdsTrackers = body.blockAds;
       if (typeof body.strictTls === 'boolean') state.preferences.strictTlsDefault = body.strictTls;
+      if (typeof body.smartFilter === 'boolean') state.preferences.smartFilterDefault = body.smartFilter;
       pushLog(
-        `Updated Leak Guard (IPv6 block=${state.preferences.leakGuard.blockIpv6}, Ad block=${state.preferences.leakGuard.blockAdsTrackers})`
+        `Updated Leak Guard (IPv6 block=${state.preferences.leakGuard.blockIpv6}, Ad block=${state.preferences.leakGuard.blockAdsTrackers}, FastFilter=${state.preferences.smartFilterDefault})`
       );
       return sendJson(res, 200, emitState());
     }
@@ -557,38 +1216,104 @@ async function handleApi(req, res, urlPath) {
       const body = await readJsonBody(req);
       const text = String(body.text || '').trim();
       if (!text) return sendJson(res, 400, { error: 'Paste a URI or subscription URL' });
+      const fastFilter = typeof body.smartFilter === 'boolean' ? body.smartFilter : state.preferences.smartFilterDefault;
+      const strictTls = Boolean(body.strictTls);
       let gid = Number(body.groupId) || 1;
       let raw = text;
+      let isNewUrlGroup = false;
+      let pendingGroup = null;
+
       if (/^https?:\/\//i.test(text) && !text.includes('\n')) {
         try {
+          sendSse('latency-progress', {
+            kind: 'importing',
+            scanning: true,
+            single: false,
+            cancelled: false,
+            total: 100,
+            done: 15,
+            onlineCount: 0,
+            label: 'Downloading subscription...',
+          });
           raw = await fetchText(text);
           const u = new URL(text);
-          gid = state.nextGroupId++;
-          state.groups.push({
-            id: gid,
+          isNewUrlGroup = true;
+          pendingGroup = {
+            id: state.nextGroupId,
             name: u.hostname,
             url: text,
             updatedAt: Date.now(),
             isBuiltin: false,
             sourceId: null,
-            smartFiltered: Boolean(body.smartFilter),
-            strictTls: Boolean(body.strictTls),
-          });
+            smartFiltered: fastFilter,
+            strictTls,
+          };
+          gid = pendingGroup.id;
         } catch (err) {
+          sendSse('latency-progress', { kind: 'importing', scanning: false, total: 100, done: 100, onlineCount: 0, label: '' });
           return sendJson(res, 400, { error: `Subscription fetch failed: ${err.message}` });
         }
       }
-      let added = parseSimpleUris(raw, gid);
-      if (!added.length && !raw.includes('://')) {
-        try {
-          const decoded = Buffer.from(raw.replace(/\s+/g, ''), 'base64').toString('utf8');
-          added = parseSimpleUris(decoded, gid);
-        } catch (_) {}
+
+      const parsed = parseSubscriptionPayload(raw);
+      if (!parsed.length) {
+        sendSse('latency-progress', { kind: 'importing', scanning: false, total: 100, done: 100, onlineCount: 0, label: '' });
+        return sendJson(res, 400, { error: 'No valid proxy URIs found in input' });
       }
-      if (!added.length) return sendJson(res, 400, { error: 'No valid proxy URIs found in input' });
-      const kept = body.smartFilter ? added.slice(0, 120) : added;
-      state.profiles.push(...kept);
-      const summary = `Imported ${kept.length} server(s)`;
+
+      if (fastFilter) {
+        sendSse('latency-progress', {
+          kind: 'importing',
+          scanning: true,
+          single: false,
+          cancelled: false,
+          total: 100,
+          done: 65,
+          onlineCount: 0,
+          label: `Fast Filter (≤ ${MAX_FAST_PING_MS} ms): probing ${parsed.length} candidates...`,
+        });
+      }
+
+      const { kept, totalRaw } = await fastFilterNodes(parsed, fastFilter, strictTls);
+      sendSse('latency-progress', {
+        kind: 'importing',
+        scanning: false,
+        single: false,
+        cancelled: false,
+        total: 100,
+        done: 100,
+        onlineCount: kept.length,
+        label: '',
+      });
+
+      if (fastFilter && totalRaw > 0 && !kept.length) {
+        return sendJson(res, 400, {
+          error: `No servers responded with ping ≤ ${MAX_FAST_PING_MS} ms (checked ${totalRaw} nodes). Uncheck 'Fast Filter (Ping ≤ 150 ms)' in Server Pools to import without the 150 ms cap.`,
+        });
+      }
+
+      if (isNewUrlGroup && pendingGroup) {
+        state.nextGroupId++;
+        state.groups.push(pendingGroup);
+      }
+
+      const existingKeys = new Set(state.profiles.map(p => `${p.type}|${p.address}:${p.port}`));
+      let addedCount = 0;
+      for (const item of kept) {
+        const key = `${item.node.type}|${item.node.address}:${item.node.port}`;
+        if (existingKeys.has(key)) continue;
+        existingKeys.add(key);
+        state.profiles.push(makeServerProfile(state.nextProfileId++, gid, item.node, item.ms));
+        addedCount++;
+      }
+      sortProfilesAscendingByLatency();
+      if (!state.selectedProfileId && state.profiles.length) {
+        state.selectedProfileId = state.profiles[0].id;
+      }
+
+      const summary = fastFilter
+        ? `Imported ${addedCount} fast server(s) (≤ ${MAX_FAST_PING_MS} ms) from ${totalRaw} raw nodes`
+        : `Imported ${addedCount} server(s)`;
       pushLog(summary);
       return sendJson(res, 200, emitState(summary));
     }
@@ -597,41 +1322,100 @@ async function handleApi(req, res, urlPath) {
       const body = await readJsonBody(req);
       const src = BUILTIN_SOURCES.find(s => s.id === body.sourceId);
       if (!src) return sendJson(res, 404, { error: 'Unknown server pool' });
-      let text = '';
+      const fastFilter = typeof body.smartFilter === 'boolean' ? body.smartFilter : state.preferences.smartFilterDefault;
+      const strictTls = Boolean(body.strictTls);
+
+      sendSse('latency-progress', {
+        kind: 'importing',
+        scanning: true,
+        single: false,
+        cancelled: false,
+        total: 100,
+        done: 15,
+        onlineCount: 0,
+        label: `Downloading ${src.name}...`,
+      });
+
+      let fetched;
       try {
-        text = await fetchText(src.url);
+        fetched = await fetchWithFallbacks([src.url, ...(src.fallbackUrls || [])]);
       } catch (err) {
+        sendSse('latency-progress', { kind: 'importing', scanning: false, total: 100, done: 100, onlineCount: 0, label: '' });
         return sendJson(res, 502, { error: `Server pool unavailable: ${err.message}` });
       }
-      let grp = state.groups.find(g => g.sourceId === src.id);
-      const targetGid = grp ? grp.id : state.nextGroupId;
-      let parsed = parseSimpleUris(text, targetGid);
+
+      const parsed = parseSubscriptionPayload(fetched.text);
       if (!parsed.length) {
-        try {
-          parsed = parseSimpleUris(Buffer.from(text.replace(/\s+/g, ''), 'base64').toString('utf8'), targetGid);
-        } catch (_) {}
-      }
-      if (!parsed.length) {
+        sendSse('latency-progress', { kind: 'importing', scanning: false, total: 100, done: 100, onlineCount: 0, label: '' });
         return sendJson(res, 502, { error: `No valid servers returned by ${src.name}` });
       }
+
+      if (fastFilter) {
+        sendSse('latency-progress', {
+          kind: 'importing',
+          scanning: true,
+          single: false,
+          cancelled: false,
+          total: 100,
+          done: 65,
+          onlineCount: 0,
+          label: `Fast Filter (≤ ${MAX_FAST_PING_MS} ms): probing ${parsed.length} candidates...`,
+        });
+      }
+
+      const { kept, totalRaw } = await fastFilterNodes(parsed, fastFilter, strictTls);
+      sendSse('latency-progress', {
+        kind: 'importing',
+        scanning: false,
+        single: false,
+        cancelled: false,
+        total: 100,
+        done: 100,
+        onlineCount: kept.length,
+        label: '',
+      });
+
+      if (fastFilter && totalRaw > 0 && !kept.length) {
+        return sendJson(res, 400, {
+          error: `${src.name}: 0 servers responded with ping ≤ ${MAX_FAST_PING_MS} ms (checked ${totalRaw} nodes). Uncheck 'Fast Filter (Ping ≤ 150 ms)' in Server Pools to import without the 150 ms cap.`,
+        });
+      }
+
+      let grp = state.groups.find(
+        g => g.sourceId === src.id || g.url === src.url || (src.fallbackUrls || []).includes(g.url)
+      );
       if (!grp) {
         grp = {
           id: state.nextGroupId++,
           name: src.name,
-          url: src.url,
+          url: fetched.url,
           updatedAt: Date.now(),
           isBuiltin: true,
           sourceId: src.id,
-          smartFiltered: Boolean(body.smartFilter),
-          strictTls: Boolean(body.strictTls),
+          smartFiltered: fastFilter,
+          strictTls,
         };
         state.groups.push(grp);
+      } else {
+        grp.name = src.name;
+        grp.url = fetched.url;
+        grp.updatedAt = Date.now();
+        grp.smartFiltered = fastFilter;
+        grp.strictTls = strictTls;
       }
-      const kept = parsed.slice(0, body.smartFilter ? 120 : 300);
+
       state.profiles = state.profiles.filter(p => p.groupId !== grp.id || p.id === state.runningId);
-      state.profiles.push(...kept);
-      grp.updatedAt = Date.now();
-      const summary = `${src.name}: imported ${kept.length} servers`;
+      for (const item of kept) {
+        state.profiles.push(makeServerProfile(state.nextProfileId++, grp.id, item.node, item.ms));
+      }
+      sortProfilesAscendingByLatency();
+      if (!state.selectedProfileId && state.profiles.length) {
+        state.selectedProfileId = state.profiles[0].id;
+      }
+
+      const summary = fastFilter
+        ? `${src.name}: imported ${kept.length} fast server(s) (≤ ${MAX_FAST_PING_MS} ms) from ${totalRaw} raw nodes`
+        : `${src.name}: imported ${kept.length} server(s)`;
       pushLog(summary);
       return sendJson(res, 200, emitState(summary));
     }
@@ -642,20 +1426,31 @@ async function handleApi(req, res, urlPath) {
       const targets = Array.isArray(body.profileIds) && body.profileIds.length
         ? state.profiles.filter(p => body.profileIds.includes(p.id))
         : state.profiles;
+      const shouldPrune = typeof body.pruneSlow === 'boolean' ? body.pruneSlow : targets.length > 1;
+      const fastLimitOn = Boolean(state.preferences.smartFilterDefault);
       const targetIds = targets.map(p => p.id);
       let done = 0;
       let online = 0;
-      for (const p of targets) {
-        if (state.scanCancelled) break;
-        const ms = 24 + Math.floor(Math.random() * 95);
+      const results = new Map();
+
+      await runPoolConcurrent(targets, 24, async p => {
+        if (state.scanCancelled) return;
+        let ms;
+        if (String(p.address || '').endsWith('.example.net')) {
+          ms = 26 + Math.floor(Math.random() * 55);
+        } else {
+          const measured = await probeTcp(p.address, p.port, 800);
+          ms = measured !== null ? measured : -1;
+        }
         p.latency = ms;
+        results.set(p.id, ms);
         done++;
-        online++;
+        if (ms > 0) online++;
         sendSse('latency-progress', {
           kind: 'latency',
-          scanning: done < targets.length,
+          scanning: done < targets.length && !state.scanCancelled,
           single: targets.length === 1,
-          cancelled: false,
+          cancelled: state.scanCancelled,
           total: targets.length,
           done,
           onlineCount: online,
@@ -664,8 +1459,55 @@ async function handleApi(req, res, urlPath) {
           targetIds,
           deltaCompleted: { [String(p.id)]: ms },
         });
+      });
+
+      sendSse('latency-progress', {
+        kind: 'latency',
+        scanning: false,
+        single: targets.length === 1,
+        cancelled: state.scanCancelled,
+        total: targets.length,
+        done,
+        onlineCount: online,
+        label: '',
+        activeIds: [],
+        targetIds,
+        deltaCompleted: {},
+      });
+
+      let summary = null;
+      if (shouldPrune && !state.scanCancelled) {
+        const pruneIds = new Set();
+        for (const [id, ms] of results.entries()) {
+          if (ms <= 0 || (fastLimitOn && ms > MAX_FAST_PING_MS)) {
+            pruneIds.add(id);
+          }
+        }
+        if (pruneIds.size > 0) {
+          if (state.runningId && pruneIds.has(state.runningId)) {
+            state.connected = false;
+            state.runningId = null;
+            state.connectedSince = null;
+          }
+          const before = state.profiles.length;
+          state.profiles = state.profiles.filter(p => !pruneIds.has(p.id));
+          const removed = before - state.profiles.length;
+          const keptTested = results.size - pruneIds.size;
+          const capNote = fastLimitOn ? ` (≤ ${MAX_FAST_PING_MS} ms)` : '';
+          summary = `Ping all: ${keptTested} kept${capNote}, ${removed} slow/offline removed`;
+          pushLog(summary);
+        } else {
+          const capNote = fastLimitOn ? ` (≤ ${MAX_FAST_PING_MS} ms)` : '';
+          summary = `Ping all: all ${results.size} server(s) passed${capNote}`;
+        }
       }
-      return sendJson(res, 200, emitState());
+
+      sortProfilesAscendingByLatency();
+      if (!state.profiles.some(p => p.id === state.selectedProfileId)) {
+        state.selectedProfileId = state.profiles[0] ? state.profiles[0].id : null;
+      }
+
+      return sendJson(res, 200, emitState(summary));
     }
 
     if (urlPath === '/api/test-speed-ip' && req.method === 'POST') {

@@ -58,14 +58,15 @@
           blockIpv6: opts.blockIpv6 ?? null,
           blockAds: opts.blockAds ?? null,
           strictTls: opts.strictTls ?? null,
+          smartFilter: opts.smartFilter ?? null,
         }),
       importText: (text, groupId, smartFilter = true, strictTls = false) =>
         invokeCmd('app_import', { text, groupId: groupId ?? null, smartFilter, strictTls }),
       readClipboard: () => invokeCmd('app_read_clipboard'),
       addBuiltinSource: (sourceId, smartFilter = true, strictTls = false) =>
         invokeCmd('app_add_builtin', { sourceId, smartFilter, strictTls }),
-      testLatency: (groupId, profileIds) =>
-        invokeCmd('app_test_latency', { groupId: groupId ?? null, profileIds: profileIds ?? null }),
+      testLatency: (groupId, profileIds, pruneSlow = null) =>
+        invokeCmd('app_test_latency', { groupId: groupId ?? null, profileIds: profileIds ?? null, pruneSlow: pruneSlow ?? null }),
       testSpeedIp: (groupId, profileIds) =>
         invokeCmd('app_test_speed_ip', { groupId: groupId ?? null, profileIds: profileIds ?? null }),
       cancelLatency: () => invokeCmd('app_cancel_latency'),
@@ -155,6 +156,7 @@
           blockIpv6: opts.blockIpv6 ?? null,
           blockAds: opts.blockAds ?? null,
           strictTls: opts.strictTls ?? null,
+          smartFilter: opts.smartFilter ?? null,
         },
       }),
     importText: (text, groupId, smartFilter = true, strictTls = false) =>
@@ -171,8 +173,8 @@
     },
     addBuiltinSource: (sourceId, smartFilter = true, strictTls = false) =>
       api('/api/builtin', { method: 'POST', body: { sourceId, smartFilter, strictTls } }),
-    testLatency: (groupId, profileIds) =>
-      api('/api/test-latency', { method: 'POST', body: { groupId, profileIds } }),
+    testLatency: (groupId, profileIds, pruneSlow = null) =>
+      api('/api/test-latency', { method: 'POST', body: { groupId, profileIds, pruneSlow } }),
     testSpeedIp: (groupId, profileIds) =>
       api('/api/test-speed-ip', { method: 'POST', body: { groupId, profileIds } }),
     cancelLatency: () => api('/api/cancel-latency', { method: 'POST' }),

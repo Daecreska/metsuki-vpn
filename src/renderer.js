@@ -569,6 +569,10 @@ function renderMain() {
   if (strictToggle && preferences && typeof preferences.strictTlsDefault === 'boolean') {
     strictToggle.checked = preferences.strictTlsDefault;
   }
+  const fastToggle = el('smartFilterToggle');
+  if (fastToggle && preferences && typeof preferences.smartFilterDefault === 'boolean') {
+    fastToggle.checked = preferences.smartFilterDefault;
+  }
 
   const footerInfo = el('footerInfo');
   if (footerInfo) {
@@ -685,7 +689,7 @@ function applyPingToElement(pingEl, latencyValue) {
   if (latencyValue && latencyValue > 0) {
     pingEl.textContent = `${latencyValue} ms`;
     if (latencyValue <= 100) pingEl.classList.add('good');
-    else if (latencyValue < 280) pingEl.classList.add('mid');
+    else if (latencyValue <= 150) pingEl.classList.add('mid');
     else pingEl.classList.add('bad');
   } else if (latencyValue !== null && latencyValue !== undefined && latencyValue < 0) {
     pingEl.textContent = 'Timeout';
@@ -867,7 +871,7 @@ function buildRowElement(p, runId, isConnected) {
     selectedProfileId = current.id;
     localStorage.setItem('sutemi_selected_id', String(current.id));
     renderMain();
-    startLatencyScan([current.id], current.name);
+    startLatencyScan([current.id], current.name, false);
   });
 
   const selectBtn = document.createElement('button');
@@ -1245,7 +1249,7 @@ async function runAction(fn) {
   }
 }
 
-async function startLatencyScan(profileIds, singleName = '') {
+async function startLatencyScan(profileIds, singleName = '', pruneSlow = null) {
   if (!appState || getSafeEngine().phase !== 'ready') {
     showToast('Core is not ready yet');
     return;
@@ -1286,8 +1290,13 @@ async function startLatencyScan(profileIds, singleName = '') {
   renderVirtualWindow(true);
 
   try {
-    const nextState = await window.sutemiUI.testLatency(null, ids);
-    if (isValidStateSnapshot(nextState)) appState = nextState;
+    const nextState = await window.sutemiUI.testLatency(null, ids, pruneSlow);
+    if (isValidStateSnapshot(nextState)) {
+      appState = nextState;
+      if (nextState.importSummary) {
+        showToast(nextState.importSummary);
+      }
+    }
   } catch (err) {
     showToast((err && err.message) ? err.message : String(err));
   } finally {
@@ -1506,7 +1515,7 @@ el('openServers').addEventListener('keydown', e => {
 el('cardPingBtn').addEventListener('click', e => {
   e.stopPropagation();
   const profile = getActiveProfile();
-  if (profile) startLatencyScan([profile.id], profile.name);
+  if (profile) startLatencyScan([profile.id], profile.name, false);
 });
 
 el('closeServersBtn').addEventListener('click', () => el('serverModal').classList.remove('open'));
@@ -1707,11 +1716,22 @@ el('connectFastestBtn').addEventListener('click', () => {
   });
 });
 
+const smartToggleEl = el('smartFilterToggle');
+if (smartToggleEl) {
+  smartToggleEl.addEventListener('change', e => {
+    const enabled = Boolean(e.target.checked);
+    runAction(async () => {
+      applyStateSnapshot(await window.sutemiUI.updateLeakGuard({ smartFilter: enabled }));
+      showToast(enabled ? 'Fast Filter (Ping ≤ 150 ms) enabled' : 'Fast Filter (≤ 150 ms) disabled');
+    });
+  });
+}
+
 el('pingBtn').addEventListener('click', () => {
   const ids = selectedIds.size > 0
     ? Array.from(selectedIds)
     : virtualState.items.map(p => p.id);
-  startLatencyScan(ids);
+  startLatencyScan(ids, '', true);
 });
 
 el('speedTestBtn').addEventListener('click', () => {
@@ -1800,7 +1820,7 @@ window.addEventListener('keydown', e => {
   } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 's') {
     e.preventDefault();
     const profile = getActiveProfile();
-    if (profile) startLatencyScan([profile.id], profile.name);
+    if (profile) startLatencyScan([profile.id], profile.name, false);
   }
 });
 

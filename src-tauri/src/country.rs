@@ -118,8 +118,9 @@ static COUNTRY_RULES: Lazy<Vec<CountryRule>> = Lazy::new(|| {
     ]
 });
 
-static STRIP_URLS_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)https?://\S+|t\.me/\S+|@\S+").unwrap());
+static STRIP_URLS_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)https?://\S+|t\.me/\S+|@\S+|[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+").unwrap()
+});
 static RU_AUDIENCE_ONLY_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:black[_\-\s]*(?:vless|ss\+?all)[_\-\s]*rus|for[_\-\s]*ru(?:s|ssia)?|bypass[_\-\s]*ru(?:s|ssia)?|ru[_\-\s]*bypass|(?:^|[\[\(\|#_\-\s])rus(?:[\]\)\s_\-\d]|$))").unwrap()
 });
