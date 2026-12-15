@@ -39,6 +39,9 @@ jobs:
           npm run lint
           if ($LASTEXITCODE -ne 0) { throw "JS syntax validation failed" }
 
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw "JS unit tests failed" }
+
       - name: Setup Rust stable toolchain & Clippy
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -63,6 +66,18 @@ jobs:
           $TempDir = Join-Path $env:RUNNER_TEMP ("sutemi-core-" + [guid]::NewGuid().ToString("N"))
           New-Item -ItemType Directory -Force -Path $CoreDir, $TempDir | Out-Null
 
+          function Invoke-WithRetry([scriptblock]$Action, [int]$MaxAttempts = 3, [string]$Label = "Operation") {
+            for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+              try {
+                return & $Action
+              } catch {
+                if ($attempt -ge $MaxAttempts) { throw }
+                Write-Host "Retry $attempt/$MaxAttempts for $Label ($($_.Exception.Message))..."
+                Start-Sleep -Seconds (2 * $attempt)
+              }
+            }
+          }
+
           function Get-GitHubReleaseAsset([string]$Repo, [string]$Tag, [string]$Pattern, [string]$Destination) {
             $api = if ($Tag) {
               "https://api.github.com/repos/$Repo/releases/tags/$Tag"
@@ -76,14 +91,18 @@ jobs:
             if ($env:GH_TOKEN) {
               $apiHeaders["Authorization"] = "Bearer $($env:GH_TOKEN)"
             }
-            $release = Invoke-RestMethod -Uri $api -Headers $apiHeaders
+            $release = Invoke-WithRetry -Label "GitHub API ($Repo)" -Action {
+              Invoke-RestMethod -Uri $api -Headers $apiHeaders
+            }
             $asset = $release.assets | Where-Object { $_.name -match $Pattern } | Select-Object -First 1
             if (-not $asset) {
               $names = ($release.assets | ForEach-Object { $_.name }) -join "`n - "
               throw "No matching ZIP asset for '$Pattern' in $Repo ($($release.tag_name)). Available:`n - $names"
             }
             Write-Host ("Downloading " + $asset.name + " (" + [math]::Round($asset.size / 1MB, 1) + " MB)...")
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $Destination -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
+            Invoke-WithRetry -Label "Asset download ($($asset.name))" -Action {
+              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $Destination -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
+            }
             return $release.tag_name
           }
 
@@ -111,7 +130,9 @@ jobs:
             if (-not (Test-Path $wintunDll)) {
               try {
                 $wtZip = Join-Path $TempDir "wintun.zip"
-                Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wtZip -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
+                Invoke-WithRetry -Label "Wintun download" -Action {
+                  Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wtZip -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
+                }
                 $wtExtract = Join-Path $TempDir "wt"
                 Expand-Archive -LiteralPath $wtZip -DestinationPath $wtExtract -Force
                 $dll = Get-ChildItem -Path $wtExtract -Filter "wintun.dll" -File -Recurse | Where-Object { $_.DirectoryName -match 'amd64' } | Select-Object -First 1
@@ -119,7 +140,7 @@ jobs:
                   Copy-Item -LiteralPath $dll.FullName -Destination $wintunDll -Force
                 }
               } catch {
-                Write-Host "Warning: Wintun fetch failed ($($_.Exception.Message)); continuing without bundled wintun.dll."
+                Write-Host "Warning: Wintun fetch failed after retries ($($_.Exception.Message)); continuing without bundled wintun.dll."
               }
             }
 
@@ -140,7 +161,7 @@ jobs:
             Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Run cargo check & clippy
+      - name: Run cargo check, clippy & unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -149,6 +170,9 @@ jobs:
 
           cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
           if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
+
+          cargo test --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
 
       - name: Build Windows NSIS installer (Tauri v2)
         shell: pwsh
@@ -162,14 +186,14 @@ jobs:
             throw "Generated installer.nsi not found under src-tauri\target\release\nsis"
           }
           $nsiText = Get-Content -LiteralPath $nsi.FullName -Raw
-          if ($nsiText -notmatch "sing-box\.exe") {
-            throw "NSIS installer script does not include sing-box.exe! Check bundle.resources in src-tauri/tauri.conf.json."
+          if (($nsiText -notmatch "sing-box\.exe") -and ($nsiText -notmatch "runtime[\\/]core")) {
+            throw "NSIS installer script does not reference runtime/core or sing-box.exe! Check bundle.resources in src-tauri/tauri.conf.json."
           }
           $exe = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $exe) {
             throw "NSIS installer .exe was not generated under src-tauri\target\release\bundle\nsis"
           }
-          Write-Host "Verified sing-box.exe is bundled inside $($nsi.FullName) -> $($exe.Name)."
+          Write-Host "Verified runtime/core bundle inside $($nsi.FullName) -> $($exe.Name)."
 
       - name: Upload Windows NSIS installer (.exe)
         uses: actions/upload-artifact@v4

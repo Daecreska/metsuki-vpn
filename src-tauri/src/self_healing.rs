@@ -18,9 +18,11 @@ const TRAFFIC_INTERVAL_SECS: u64 = 2;
 async fn handle_unexpected_core_exit(app: &AppHandle, engine: &SharedEngine) {
     let dead_core = {
         let mut core_guard = engine.core.lock().await;
-        match core_guard.as_mut() {
-            Some(c) if !c.is_alive() => core_guard.take(),
-            _ => None,
+        let is_dead = core_guard.as_mut().map(|c| !c.is_alive()).unwrap_or(false);
+        if is_dead {
+            core_guard.take()
+        } else {
+            None
         }
     };
 

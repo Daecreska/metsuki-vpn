@@ -306,6 +306,7 @@ fn push_proc_line(buf: &Arc<Mutex<Vec<String>>>, line: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_core_process(
     kind: CoreKind,
     bin_path: &Path,
