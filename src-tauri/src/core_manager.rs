@@ -153,6 +153,68 @@ pub async fn detect_core_version(bin_path: &Path, kind: CoreKind) -> String {
     }
 }
 
+pub fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn relaunch_as_admin() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Cannot locate Sutemi executable: {e}"))?;
+        let verb = to_wide_null(OsStr::new("runas"));
+        let file = to_wide_null(exe.as_os_str());
+        let params = to_wide_null(OsStr::new("--enable-tun"));
+        let dir = exe.parent().map(|p| to_wide_null(p.as_os_str()));
+
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            return Err("UAC elevation was cancelled or denied by Windows".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("UAC elevation is only supported on Windows".into())
+    }
+}
+
+pub fn is_port_bind_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("address already in use")
+        || low.contains("only one usage of each socket address")
+        || low.contains("os error 10048")
+        || low.contains("os error 10013")
+        || low.contains("listen tcp")
+        || low.contains("bind:")
+}
+
 pub struct RunningCore {
     pub kind: CoreKind,
     pub child: Child,
@@ -164,6 +226,9 @@ pub struct RunningCore {
     pub last_total_down: u64,
     pub last_total_up: u64,
     pub last_sample_at: Instant,
+    pub stdout_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub stderr_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub process_lines: Arc<Mutex<Vec<String>>>,
 }
 
 impl RunningCore {
@@ -179,6 +244,37 @@ impl RunningCore {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    pub fn last_exit_detail(&mut self) -> String {
+        let code_info = match self.child.try_wait() {
+            Ok(Some(status)) => format!("exit {status}"),
+            Ok(None) => "unexpected exit".to_string(),
+            Err(e) => format!("wait error: {e}"),
+        };
+        if let Ok(lines) = self.process_lines.lock() {
+            if let Some(detail) = lines
+                .iter()
+                .rev()
+                .find(|l| {
+                    let low = l.to_ascii_lowercase();
+                    low.contains("fatal") || low.contains("error") || low.contains("panic")
+                })
+                .or_else(|| lines.last())
+            {
+                return format!("{detail} ({code_info})");
+            }
+        }
+        code_info
+    }
+
+    pub async fn flush_logs(&mut self) {
+        if let Some(h) = self.stderr_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(400), h).await;
+        }
+        if let Some(h) = self.stdout_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
+        }
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -186,6 +282,7 @@ impl RunningCore {
     pub async fn stop(&mut self) {
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        self.flush_logs().await;
     }
 }
 
@@ -197,6 +294,15 @@ pub fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: impl Into<String>) {
             guard.pop_front();
         }
         guard.push_back(entry);
+    }
+}
+
+fn push_proc_line(buf: &Arc<Mutex<Vec<String>>>, line: &str) {
+    if let Ok(mut guard) = buf.lock() {
+        if guard.len() >= 60 {
+            guard.remove(0);
+        }
+        guard.push(line.to_string());
     }
 }
 
@@ -234,32 +340,41 @@ pub fn spawn_core_process(
         .map_err(|e| format!("Failed to start {} at {}: {e}", kind.as_str(), bin_path.display()))?;
 
     let job = child.id().and_then(JobGuard::create_and_assign);
+    let process_lines = Arc::new(Mutex::new(Vec::with_capacity(32)));
 
-    if let Some(stdout) = child.stdout.take() {
+    let stdout_task = child.stdout.take().map(|stdout| {
         let log_sink = Arc::clone(&logs);
+        let proc_sink = Arc::clone(&process_lines);
         let prefix = kind.as_str().to_string();
         tauri::async_runtime::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                if !line.trim().is_empty() {
-                    push_log(&log_sink, format!("[{prefix}] {line}"));
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let formatted = format!("[{prefix}] {trimmed}");
+                    push_proc_line(&proc_sink, &formatted);
+                    push_log(&log_sink, formatted);
                 }
             }
-        });
-    }
+        })
+    });
 
-    if let Some(stderr) = child.stderr.take() {
+    let stderr_task = child.stderr.take().map(|stderr| {
         let log_sink = Arc::clone(&logs);
+        let proc_sink = Arc::clone(&process_lines);
         let prefix = kind.as_str().to_string();
         tauri::async_runtime::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                if !line.trim().is_empty() {
-                    push_log(&log_sink, format!("[{prefix}] {line}"));
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let formatted = format!("[{prefix}] {trimmed}");
+                    push_proc_line(&proc_sink, &formatted);
+                    push_log(&log_sink, formatted);
                 }
             }
-        });
-    }
+        })
+    });
 
     Ok(RunningCore {
         kind,
@@ -272,6 +387,9 @@ pub fn spawn_core_process(
         last_total_down: 0,
         last_total_up: 0,
         last_sample_at: Instant::now(),
+        stdout_task,
+        stderr_task,
+        process_lines,
     })
 }
 
@@ -314,7 +432,7 @@ pub async fn validate_singbox_config(bin_path: &Path, config_path: &Path) -> Res
 pub async fn wait_for_core_ready(
     core: &mut RunningCore,
     client: &Client,
-    logs: &Arc<Mutex<VecDeque<String>>>,
+    _logs: &Arc<Mutex<VecDeque<String>>>,
     timeout_ms: u64,
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -323,25 +441,9 @@ pub async fn wait_for_core_ready(
 
     while Instant::now() < deadline {
         if !core.is_alive() {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let last_err = logs.lock().ok().and_then(|guard| {
-                guard
-                    .iter()
-                    .rev()
-                    .find(|l| {
-                        let low = l.to_ascii_lowercase();
-                        low.contains("fatal") || low.contains("error") || low.contains("[sing-box]") || low.contains("[xray]")
-                    })
-                    .cloned()
-            });
-            return if let Some(detail) = last_err {
-                Err(format!("{} failed to start: {detail}", core.kind.as_str()))
-            } else {
-                Err(format!(
-                    "{} exited immediately on startup. Check Settings -> Logs for details.",
-                    core.kind.as_str()
-                ))
-            };
+            core.flush_logs().await;
+            let detail = core.last_exit_detail();
+            return Err(format!("{} failed to start: {detail}", core.kind.as_str()));
         }
 
         match core.kind {

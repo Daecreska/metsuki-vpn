@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-pub const DELAY_TEST_URL: &str = "https://cp.cloudflare.com/generate_204";
+pub const DELAY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
 pub const PROBE_DELAY_TIMEOUT_MS: u64 = 3500;
-const PROBE_BATCH_SIZE: usize = 96;
+const PROBE_BATCH_SIZE: usize = 48;
 
 pub struct LatencyScanResult {
     pub results: HashMap<i64, i64>,
@@ -226,7 +226,7 @@ where
             return Err(format!("Probe engine failed to start: {e}"));
         }
 
-        let sem = Arc::new(Semaphore::new(16));
+        let sem = Arc::new(Semaphore::new(8));
         let mut handles = Vec::with_capacity(valid_chunk.len());
         let active_batch: Vec<i64> = valid_chunk.iter().map(|p| p.id).collect();
 
@@ -348,8 +348,8 @@ where
 }
 
 /// Stage 2 batch headless `sing-box` verification used during subscription/pool import.
-/// Spawns an isolated Clash-API-only `sing-box` probe per batch of up to 96 candidates,
-/// performs warm-up + 2nd warm HTTP-204 ping (`cp.cloudflare.com/generate_204`),
+/// Spawns an isolated Clash-API-only `sing-box` probe per batch of up to 48 candidates,
+/// performs warm-up + 2nd warm HTTP-204 ping (`www.gstatic.com/generate_204`),
 /// and guarantees cleanup of process + temp config on completion, error, or cancellation.
 pub async fn verify_candidates_via_singbox<F>(
     singbox_bin: &Path,
@@ -434,7 +434,7 @@ where
             return Err(format!("Import verification probe failed to start: {e}"));
         }
 
-        let sem = Arc::new(Semaphore::new(20));
+        let sem = Arc::new(Semaphore::new(8));
         let mut handles = Vec::with_capacity(valid_chunk.len());
 
         for p in &valid_chunk {
@@ -639,7 +639,7 @@ where
     let cfg = json!({
         "log": { "level": "warn", "timestamp": false },
         "dns": {
-            "servers": [{ "tag": "dns-direct", "address": "1.1.1.1", "detour": "direct" }],
+            "servers": [{ "tag": "dns-local", "address": "1.1.1.1", "strategy": "ipv4_only", "detour": "direct" }],
             "strategy": "ipv4_only"
         },
         "inbounds": [{
@@ -651,7 +651,11 @@ where
         "outbounds": outbounds,
         "route": {
             "auto_detect_interface": true,
-            "final": "Probe-Select"
+            "final": "Probe-Select",
+            "rules": [
+                { "action": "sniff" },
+                { "protocol": "dns", "action": "hijack-dns" }
+            ]
         },
         "experimental": {
             "clash_api": {

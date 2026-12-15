@@ -122,10 +122,14 @@ mod win_impl {
             } else {
                 let _ = key.set_value("ProxyServer", &backup.proxy_server);
             }
-            if !backup.proxy_override.is_empty() {
+            if backup.proxy_override.is_empty() {
+                let _ = key.delete_value("ProxyOverride");
+            } else {
                 let _ = key.set_value("ProxyOverride", &backup.proxy_override);
             }
-            if !backup.auto_config_url.is_empty() {
+            if backup.auto_config_url.is_empty() {
+                let _ = key.delete_value("AutoConfigURL");
+            } else {
                 let _ = key.set_value("AutoConfigURL", &backup.auto_config_url);
             }
             let _ = fs::remove_file(backup_path);
@@ -247,8 +251,18 @@ pub fn inspect_windows_proxy_state(backup_path: &Path) -> WindowsProxyInspection
 }
 
 #[cfg(windows)]
+static SHUTDOWN_GUARD_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
 pub fn install_console_ctrl_handler() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+        TranslateMessage, MSG, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
+    };
 
     unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
         restore_proxy_emergency_sync();
@@ -257,6 +271,81 @@ pub fn install_console_ctrl_handler() {
 
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(handler), 1);
+    }
+
+    if SHUTDOWN_GUARD_STARTED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+    {
+        let _ = std::thread::Builder::new()
+            .name("sutemi-shutdown-guard".into())
+            .spawn(|| unsafe {
+                unsafe extern "system" fn wnd_proc(
+                    hwnd: HWND,
+                    msg: u32,
+                    wparam: WPARAM,
+                    lparam: LPARAM,
+                ) -> LRESULT {
+                    match msg {
+                        WM_QUERYENDSESSION => {
+                            restore_proxy_emergency_sync();
+                            1
+                        }
+                        WM_ENDSESSION => {
+                            if wparam != 0 {
+                                restore_proxy_emergency_sync();
+                            }
+                            0
+                        }
+                        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                    }
+                }
+
+                let class_name: Vec<u16> = "SutemiShutdownGuardClass\0".encode_utf16().collect();
+                let hinstance = GetModuleHandleW(std::ptr::null());
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                };
+                if RegisterClassW(&wc) == 0 {
+                    return;
+                }
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    hinstance,
+                    std::ptr::null(),
+                );
+                if hwnd.is_null() {
+                    return;
+                }
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            });
     }
 }
 

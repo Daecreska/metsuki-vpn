@@ -4,12 +4,11 @@ A standalone, high-performance Windows VPN client built with **Tauri v2 + Rust**
 
 ## Key Capabilities
 
-- **Multi-Exit Matrix**: Parallel task-based routing in a single core configuration — dedicated `AI-Clean` channel for ChatGPT/Claude/Gemini/AI Studio, `Stream-Turbo` for video/streaming, `Direct-Bypass` for local LAN, banks, and games, and `Main-Tunnel` for everything else.
-- **Zero-Drop Self-Healing Engine**: Hot-standby node pool with background real HTTPS probing, sub-300ms Clash API auto-failover without dropping active sessions, and parallel Connection Racing.
-- **AI-Trust Radar & Leak Guard**: Deep verification for Gemini, AI Studio, ChatGPT, and Claude (detecting geo-blocks, Cloudflare challenges, and CAPTCHAs), automatic quarantine of AI-blocked nodes, forced DoH inside tunnel, IPv6 leak blocking, and DNS tracker filtering.
-- **ISP-Fingerprint Network Doctor**: One-click diagnostics checking Direct DNS vs DoH, UDP/QUIC reachability, TLS 1.3 SNI interference, and Windows proxy/TUN health — with one-click optimal profile remediation.
-- **Native Windows Proxy Deadman Switch**: Atomic `%LOCALAPPDATA%\Sutemi\proxy-backup.json` backup, `InternetSetOptionW` instant refresh, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `WM_ENDSESSION` + `RunOnce` safety net so Windows never gets stuck with a dead proxy.
-- **Live Network X-Ray & Smart Presets**: Real-time route inspector (`process/domain → exit channel`) and 1-click presets (`Work & AI`, `Stealth Anti-DPI`, `Gaming + Stream`, `Total Lockdown`).
+- **Single-Tunnel High-Speed Architecture**: Clean `sing-box` 1.11+ (with optional `xray-core` fallback) configuration routing internet traffic through the verified tunnel while bypassing local/LAN private ranges.
+- **Zero-Drop Self-Healing Engine**: Hot-standby node pool with background real HTTPS probing, Clash API auto-failover without dropping active sessions, parallel Connection Racing, and automatic dead-core detection & recovery.
+- **AI-Trust Radar & Leak Guard**: Parallel exit IP verification with realistic browser headers for Gemini, AI Studio, ChatGPT/OpenAI, and Claude (distinguishing geo-blocks from WAF/timeouts), quarantined AI-blocked nodes, forced DoH inside tunnel, IPv6 leak blocking, and DNS tracker filtering.
+- **Network Doctor Diagnostics**: One-click diagnostics checking Direct DNS vs DoH, real RFC 5389 STUN/UDP reachability, TLS 1.3 SNI interference, and Windows proxy/TUN health — with one-click optimal profile remediation.
+- **Native Windows Proxy Deadman Switch & UAC TUN Mode**: Atomic `%LOCALAPPDATA%\Sutemi\proxy-backup.json` backup, `InternetSetOptionW` instant refresh, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `WM_QUERYENDSESSION`/`WM_ENDSESSION` hidden shutdown guard, `RunOnce` safety net, and one-click UAC elevation for TUN mode.
 
 ## Local Setup (Windows)
 

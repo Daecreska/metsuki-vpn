@@ -114,8 +114,8 @@ const BUILTIN_SOURCES = [
   },
 ];
 
-const MAX_FAST_PING_MS = 150;
-const ADAPTIVE_FALLBACK_MAX_MS = 260;
+const MAX_FAST_PING_MS = 200;
+const ADAPTIVE_FALLBACK_MAX_MS = 320;
 const ADAPTIVE_MIN_FAST_COUNT = 15;
 const UNFILTERED_MAX_MS = 500;
 const FAST_PROBE_TIMEOUT_MS = 450;
@@ -301,13 +301,14 @@ function buildSnapshot(importSummary = null) {
       singboxAvailable: true,
       xrayAvailable: true,
       wintunAvailable: true,
+      isAdmin: false,
       corePath: 'runtime/core/sing-box.exe',
       isPreview: true,
     },
     status: {
       state: state.connected ? 'running' : 'stopped',
       runningId: state.connected ? state.runningId : null,
-      version: state.preferences.coreKind === 'xray' ? 'Xray 25.1.30' : 'sing-box 1.11.4',
+      version: state.preferences.coreKind === 'xray' ? 'Xray 25.1.30' : 'sing-box 1.11.15',
       tunActive: state.connected && state.preferences.mode === 'tun',
       tunConflict: null,
       degraded: null,
@@ -1023,8 +1024,9 @@ async function fastFilterNodes(nodes, fastFilter, strictTls) {
     }
   }
 
+  const midMin = MAX_FAST_PING_MS + 1;
   const summaryNote = midCount > 0
-    ? `${fast.length} servers (${fastCount} ≤${MAX_FAST_PING_MS} ms + ${midCount} fallback 151–${ADAPTIVE_FALLBACK_MAX_MS} ms from ${totalRaw} raw)`
+    ? `${fast.length} servers (${fastCount} ≤${MAX_FAST_PING_MS} ms + ${midCount} fallback ${midMin}–${ADAPTIVE_FALLBACK_MAX_MS} ms from ${totalRaw} raw)`
     : `${fast.length} fast servers (≤ ${MAX_FAST_PING_MS} ms from ${totalRaw} raw)`;
 
   return { kept: fast, totalRaw, summaryNote };
@@ -1175,10 +1177,10 @@ async function runRealNetworkDoctorPreview() {
       },
       {
         id: 'udp',
-        title: 'UDP / QUIC Reachability',
+        title: 'UDP / STUN Reachability',
         status: 'ok',
-        summary: 'UDP/QUIC ready for Hysteria2 & TUIC',
-        detail: 'Low-latency QUIC transport available for fast encrypted tunneling.',
+        summary: 'UDP/STUN ready for Hysteria2 & TUIC',
+        detail: 'STUN binding probe verified low-latency UDP traversal for QUIC transports.',
         latencyMs: 24,
       },
       {
@@ -1394,7 +1396,7 @@ async function handleApi(req, res, urlPath) {
       if (totalRaw > 0 && !kept.length) {
         return sendJson(res, 400, {
           error: fastFilter
-            ? `0 servers responded within ≤ ${ADAPTIVE_FALLBACK_MAX_MS} ms (checked ${totalRaw} nodes). Uncheck 'Fast Filter (Smart ≤ 150ms)' in Server Pools to allow up to ${UNFILTERED_MAX_MS} ms.`
+            ? `0 servers responded within ≤ ${ADAPTIVE_FALLBACK_MAX_MS} ms (checked ${totalRaw} nodes). Uncheck 'Fast Filter (Smart ≤ ${MAX_FAST_PING_MS}ms)' in Server Pools to allow up to ${UNFILTERED_MAX_MS} ms.`
             : `0 servers responded within ≤ ${UNFILTERED_MAX_MS} ms (checked ${totalRaw} nodes).`,
         });
       }
@@ -1483,7 +1485,7 @@ async function handleApi(req, res, urlPath) {
       if (totalRaw > 0 && !kept.length) {
         return sendJson(res, 400, {
           error: fastFilter
-            ? `${src.name}: 0 servers responded within ≤ ${ADAPTIVE_FALLBACK_MAX_MS} ms (checked ${totalRaw} nodes). Uncheck 'Fast Filter (Smart ≤ 150ms)' in Server Pools to allow up to ${UNFILTERED_MAX_MS} ms.`
+            ? `${src.name}: 0 servers responded within ≤ ${ADAPTIVE_FALLBACK_MAX_MS} ms (checked ${totalRaw} nodes). Uncheck 'Fast Filter (Smart ≤ ${MAX_FAST_PING_MS}ms)' in Server Pools to allow up to ${UNFILTERED_MAX_MS} ms.`
             : `${src.name}: 0 servers responded within ≤ ${UNFILTERED_MAX_MS} ms (checked ${totalRaw} nodes).`,
         });
       }
@@ -1531,8 +1533,8 @@ async function handleApi(req, res, urlPath) {
       const targets = Array.isArray(body.profileIds) && body.profileIds.length
         ? state.profiles.filter(p => body.profileIds.includes(p.id))
         : state.profiles;
-      const shouldPrune = typeof body.pruneSlow === 'boolean' ? body.pruneSlow : targets.length > 1;
-      const fastLimitOn = Boolean(state.preferences.smartFilterDefault);
+      const pruneDeadOnly = typeof body.pruneDead === 'boolean' ? body.pruneDead : targets.length > 1;
+      const trimSlow = Boolean(body.pruneSlow);
       const targetIds = targets.map(p => p.id);
       let done = 0;
       let online = 0;
@@ -1581,20 +1583,22 @@ async function handleApi(req, res, urlPath) {
       });
 
       let summary = null;
-      if (shouldPrune && !state.scanCancelled) {
+      if ((pruneDeadOnly || trimSlow) && !state.scanCancelled) {
         const activeId = state.connected ? state.runningId : null;
         const pruneIds = new Set();
         let deadRemoved = 0;
         let slowRemoved = 0;
 
-        for (const [id, ms] of results.entries()) {
-          if (ms <= 0 && id !== activeId) {
-            pruneIds.add(id);
-            deadRemoved++;
+        if (pruneDeadOnly) {
+          for (const [id, ms] of results.entries()) {
+            if (ms <= 0 && id !== activeId) {
+              pruneIds.add(id);
+              deadRemoved++;
+            }
           }
         }
 
-        if (fastLimitOn) {
+        if (trimSlow) {
           const fastSurvivors = state.profiles.filter(
             p => !pruneIds.has(p.id) && typeof p.latency === 'number' && p.latency > 0 && p.latency <= MAX_FAST_PING_MS
           ).length;
@@ -1756,6 +1760,13 @@ async function handleApi(req, res, urlPath) {
       const report = await runRealNetworkDoctorPreview();
       pushLog(`Network Doctor completed: ${report.ispFingerprint}`);
       return sendJson(res, 200, report);
+    }
+
+    if (urlPath === '/api/relaunch-elevated' && req.method === 'POST') {
+      return sendJson(res, 200, {
+        ok: false,
+        message: 'UAC elevation requires the Windows desktop build (npm run tauri:dev)',
+      });
     }
 
     if (urlPath === '/api/apply-doctor-profile' && req.method === 'POST') {

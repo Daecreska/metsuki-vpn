@@ -65,8 +65,13 @@
       readClipboard: () => invokeCmd('app_read_clipboard'),
       addBuiltinSource: (sourceId, smartFilter = true, strictTls = false) =>
         invokeCmd('app_add_builtin', { sourceId, smartFilter, strictTls }),
-      testLatency: (groupId, profileIds, pruneSlow = null) =>
-        invokeCmd('app_test_latency', { groupId: groupId ?? null, profileIds: profileIds ?? null, pruneSlow: pruneSlow ?? null }),
+      testLatency: (groupId, profileIds, pruneDead = null, pruneSlow = false) =>
+        invokeCmd('app_test_latency', {
+          groupId: groupId ?? null,
+          profileIds: profileIds ?? null,
+          pruneDead: pruneDead ?? null,
+          pruneSlow: Boolean(pruneSlow),
+        }),
       testSpeedIp: (groupId, profileIds) =>
         invokeCmd('app_test_speed_ip', { groupId: groupId ?? null, profileIds: profileIds ?? null }),
       cancelLatency: () => invokeCmd('app_cancel_latency'),
@@ -78,6 +83,7 @@
       getLogs: () => invokeCmd('app_get_logs'),
       restartEngine: () => invokeCmd('app_restart_engine'),
       runNetworkDoctor: () => invokeCmd('app_run_network_doctor'),
+      relaunchElevated: () => invokeCmd('app_relaunch_elevated'),
       applyDoctorProfile: (strictTls = false, fixProxy = true) =>
         invokeCmd('app_apply_doctor_profile', {
           strictTls: Boolean(strictTls),
@@ -173,8 +179,11 @@
     },
     addBuiltinSource: (sourceId, smartFilter = true, strictTls = false) =>
       api('/api/builtin', { method: 'POST', body: { sourceId, smartFilter, strictTls } }),
-    testLatency: (groupId, profileIds, pruneSlow = null) =>
-      api('/api/test-latency', { method: 'POST', body: { groupId, profileIds, pruneSlow } }),
+    testLatency: (groupId, profileIds, pruneDead = null, pruneSlow = false) =>
+      api('/api/test-latency', {
+        method: 'POST',
+        body: { groupId, profileIds, pruneDead, pruneSlow: Boolean(pruneSlow) },
+      }),
     testSpeedIp: (groupId, profileIds) =>
       api('/api/test-speed-ip', { method: 'POST', body: { groupId, profileIds } }),
     cancelLatency: () => api('/api/cancel-latency', { method: 'POST' }),
@@ -189,6 +198,7 @@
     },
     restartEngine: () => api('/api/restart-engine', { method: 'POST' }),
     runNetworkDoctor: () => api('/api/network-doctor', { method: 'POST' }),
+    relaunchElevated: () => api('/api/relaunch-elevated', { method: 'POST' }),
     applyDoctorProfile: (strictTls = false, fixProxy = true) =>
       api('/api/apply-doctor-profile', {
         method: 'POST',

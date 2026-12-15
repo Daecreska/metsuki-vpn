@@ -76,16 +76,38 @@ async fn check_dns_vs_doh() -> (DoctorCheckItem, bool) {
     )
 }
 
+const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
+
+pub fn build_stun_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0] = 0x00;
+    pkt[1] = 0x01; // Binding Request
+    pkt[2] = 0x00;
+    pkt[3] = 0x00; // Payload length = 0
+    pkt[4..8].copy_from_slice(&STUN_MAGIC_COOKIE);
+    pkt[8..20].copy_from_slice(&tx_id);
+    pkt
+}
+
+pub fn is_valid_stun_binding_response(buf: &[u8], expected_tx: &[u8; 12]) -> bool {
+    if buf.len() < 20 {
+        return false;
+    }
+    // 0x0101 = STUN Binding Success Response
+    buf[0] == 0x01
+        && buf[1] == 0x01
+        && buf[4..8] == STUN_MAGIC_COOKIE
+        && buf[8..20] == expected_tx[..]
+}
+
 async fn check_udp_quic() -> (DoctorCheckItem, bool) {
-    let started = Instant::now();
-    // Craft a minimal valid QUIC v1 Initial-like UDP probe (1200 bytes padded) to 1.1.1.1:443
     let socket = match UdpSocket::bind("0.0.0.0:0").await {
         Ok(s) => s,
         Err(e) => {
             return (
                 DoctorCheckItem {
                     id: "udp".into(),
-                    title: "UDP / QUIC Reachability".into(),
+                    title: "UDP / STUN Reachability".into(),
                     status: "warn".into(),
                     summary: "UDP socket bind error".into(),
                     detail: format!("Cannot bind local UDP socket: {e}"),
@@ -96,36 +118,54 @@ async fn check_udp_quic() -> (DoctorCheckItem, bool) {
         }
     };
 
-    let mut packet = vec![0u8; 1200];
-    packet[0] = 0xc3; // Long header Initial
-    packet[1] = 0x00;
-    packet[2] = 0x00;
-    packet[3] = 0x00;
-    packet[4] = 0x01; // QUIC v1
-    packet[5] = 0x08; // DCID len 8
-    packet[14] = 0x08; // SCID len 8
+    let mut tx_id = [0u8; 12];
+    if getrandom::getrandom(&mut tx_id).is_err() {
+        let now = Utc::now().timestamp_nanos_opt().unwrap_or(1) as u64;
+        tx_id[..8].copy_from_slice(&now.to_le_bytes());
+    }
+    let packet = build_stun_binding_request(tx_id);
 
-    let send_ok = socket.send_to(&packet, "1.1.1.1:443").await.is_ok();
-    let mut recv_buf = [0u8; 1500];
-    let recv_ok = if send_ok {
-        timeout(Duration::from_millis(1600), socket.recv_from(&mut recv_buf))
-            .await
-            .map(|r| r.is_ok())
-            .unwrap_or(false)
-    } else {
-        false
-    };
-    let ms = started.elapsed().as_millis() as u64;
+    let stun_targets = [
+        ("stun.cloudflare.com:3478", "Cloudflare STUN"),
+        ("stun.l.google.com:19302", "Google STUN"),
+    ];
 
-    if recv_ok {
+    let started = Instant::now();
+    let mut matched_label: Option<&str> = None;
+
+    for (addr, label) in stun_targets {
+        let resolved = match timeout(Duration::from_millis(1200), tokio::net::lookup_host(addr)).await
+        {
+            Ok(Ok(mut addrs)) => addrs.find(|a| a.is_ipv4()),
+            _ => None,
+        };
+        let Some(target_sock) = resolved else {
+            continue;
+        };
+        if socket.send_to(&packet, target_sock).await.is_err() {
+            continue;
+        }
+        let mut recv_buf = [0u8; 512];
+        if let Ok(Ok((len, _))) =
+            timeout(Duration::from_millis(1500), socket.recv_from(&mut recv_buf)).await
+        {
+            if is_valid_stun_binding_response(&recv_buf[..len], &tx_id) {
+                matched_label = Some(label);
+                break;
+            }
+        }
+    }
+
+    let ms = started.elapsed().as_millis().max(1) as u64;
+
+    if let Some(label) = matched_label {
         (
             DoctorCheckItem {
                 id: "udp".into(),
-                title: "UDP / QUIC Reachability".into(),
+                title: "UDP / STUN Reachability".into(),
                 status: "ok".into(),
-                summary: format!("UDP/QUIC open ({ms} ms)"),
-                detail: "Hysteria2 & TUIC high-speed QUIC protocols are fully reachable on your ISP."
-                    .into(),
+                summary: format!("UDP open via {label} ({ms} ms)"),
+                detail: "RFC 5389 STUN Binding handshake succeeded. Hysteria2 & TUIC UDP transport are reachable.".into(),
                 latency_ms: Some(ms),
             },
             false,
@@ -134,10 +174,10 @@ async fn check_udp_quic() -> (DoctorCheckItem, bool) {
         (
             DoctorCheckItem {
                 id: "udp".into(),
-                title: "UDP / QUIC Reachability".into(),
+                title: "UDP / STUN Reachability".into(),
                 status: "warn".into(),
-                summary: "UDP/QUIC throttled or blocked".into(),
-                detail: "ISP drops UDP:443 QUIC handshakes. Prefer VLESS-Reality servers over TCP:443.".into(),
+                summary: "UDP/STUN throttled or blocked".into(),
+                detail: "ISP dropped RFC 5389 STUN probes (3478/19302). Prefer VLESS-Reality over TCP:443.".into(),
                 latency_ms: None,
             },
             true,
@@ -326,5 +366,31 @@ pub async fn run_network_doctor(
         recommended_actions: actions,
         stuck_proxy_detected: stuck_proxy,
         checks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stun_packet_builds_and_validates_rfc5389() {
+        let tx = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let req = build_stun_binding_request(tx);
+        assert_eq!(req[0..2], [0x00, 0x01]);
+        assert_eq!(req[4..8], STUN_MAGIC_COOKIE);
+        assert_eq!(req[8..20], tx);
+
+        let mut resp = [0u8; 28];
+        resp[0] = 0x01;
+        resp[1] = 0x01;
+        resp[3] = 8;
+        resp[4..8].copy_from_slice(&STUN_MAGIC_COOKIE);
+        resp[8..20].copy_from_slice(&tx);
+        assert!(is_valid_stun_binding_response(&resp, &tx));
+
+        let wrong_tx = [9u8; 12];
+        assert!(!is_valid_stun_binding_response(&resp, &wrong_tx));
+        assert!(!is_valid_stun_binding_response(&resp[..12], &tx));
     }
 }

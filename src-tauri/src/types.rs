@@ -259,6 +259,8 @@ pub struct EngineMeta {
     pub core_path: String,
     #[serde(default)]
     pub is_preview: bool,
+    #[serde(default)]
+    pub is_admin: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

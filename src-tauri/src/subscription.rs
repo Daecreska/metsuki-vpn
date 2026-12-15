@@ -332,7 +332,7 @@ where
             emit_import_progress(&mut on_progress, false, 100, 0, String::new());
             return Err(if total_live > 0 {
                 format!(
-                    "0 verified servers ≤ {ADAPTIVE_FALLBACK_MAX_MS} ms ({total_live} live nodes were > {ADAPTIVE_FALLBACK_MAX_MS} ms). Uncheck 'Fast Filter (Smart ≤ 150ms)' to allow up to {UNFILTERED_MAX_MS} ms."
+                    "0 verified servers ≤ {ADAPTIVE_FALLBACK_MAX_MS} ms ({total_live} live nodes were > {ADAPTIVE_FALLBACK_MAX_MS} ms). Uncheck 'Fast Filter (Smart ≤ {MAX_FAST_PING_MS}ms)' to allow up to {UNFILTERED_MAX_MS} ms."
                 )
             } else {
                 format!(
@@ -341,9 +341,10 @@ where
             });
         }
 
+        let mid_min = MAX_FAST_PING_MS + 1;
         let summary = if mid_count > 0 {
             format!(
-                "Imported {} verified servers ({fast_count} ≤{MAX_FAST_PING_MS} ms + {mid_count} fallback 151–{ADAPTIVE_FALLBACK_MAX_MS} ms from {raw_count} raw)",
+                "Imported {} verified servers ({fast_count} ≤{MAX_FAST_PING_MS} ms + {mid_count} fallback {mid_min}–{ADAPTIVE_FALLBACK_MAX_MS} ms from {raw_count} raw)",
                 fast.len()
             )
         } else {

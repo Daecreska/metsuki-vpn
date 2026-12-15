@@ -3,6 +3,7 @@ use crate::core_manager::{
     build_local_api_client, clash_fetch_traffic, clash_switch_selector, clash_test_delay,
     push_log,
 };
+use crate::proxy_guard::disable_system_proxy;
 use crate::types::{CoreKind, FailoverEvent, LiveStats};
 use crate::SharedEngine;
 use chrono::Utc;
@@ -14,34 +15,110 @@ const HEALTH_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 const HEALTH_INTERVAL_SECS: u64 = 45;
 const TRAFFIC_INTERVAL_SECS: u64 = 2;
 
+async fn handle_unexpected_core_exit(app: &AppHandle, engine: &SharedEngine) {
+    let dead_core = {
+        let mut core_guard = engine.core.lock().await;
+        match core_guard.as_mut() {
+            Some(c) if !c.is_alive() => core_guard.take(),
+            _ => None,
+        }
+    };
+
+    let Some(mut dead) = dead_core else {
+        return;
+    };
+
+    dead.flush_logs().await;
+    let detail = dead.last_exit_detail();
+    let kind_name = dead.kind.as_str();
+
+    engine.cancel_active_ai_check().await;
+    if let Err(e) = disable_system_proxy(&engine.paths.proxy_backup_file) {
+        push_log(&engine.logs, format!("Proxy restore warning after core crash: {e}"));
+    }
+
+    let msg = format!("{kind_name} core exited unexpectedly: {detail}");
+    push_log(&engine.logs, msg.as_str());
+
+    {
+        let mut rt = engine.runtime.lock().await;
+        rt.status.state = "stopped".into();
+        rt.status.running_id = None;
+        rt.status.tun_active = false;
+        rt.status.tun_conflict = None;
+        rt.status.degraded = Some(msg);
+        rt.status.connected_since = None;
+        rt.standby_ids.clear();
+        rt.system_proxy_active = false;
+        rt.proxy_endpoint = "127.0.0.1:0".into();
+        rt.clash_api_endpoint.clear();
+    }
+
+    {
+        let mut live = engine.live_stats.lock().await;
+        *live = LiveStats::default();
+    }
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+}
+
 pub fn spawn_background_monitors(app: AppHandle, engine: Arc<SharedEngine>) {
-    // 1. Live Traffic B/s monitor (every 2s via Clash API)
+    // 1. Live Traffic B/s + Core Liveness Monitor (every 2s via Clash API)
+    let app_traffic = app.clone();
     let engine_traffic = Arc::clone(&engine);
     tauri::async_runtime::spawn(async move {
         let client = build_local_api_client();
+        let mut tick: u32 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(TRAFFIC_INTERVAL_SECS)).await;
+            tick = tick.wrapping_add(1);
 
-            let (clash_info, failover_count, running_id) = {
+            let (clash_info, failover_count, running_id, core_died) = {
                 let mut core_guard = engine_traffic.core.lock().await;
                 let Some(running) = core_guard.as_mut() else {
+                    drop(core_guard);
                     let mut live = engine_traffic.live_stats.lock().await;
                     if live.connected {
                         *live = LiveStats::default();
                     }
                     continue;
                 };
-                if !running.is_alive() || running.kind != CoreKind::SingBox {
+                if !running.is_alive() {
+                    (None, 0, None, true)
+                } else if running.kind != CoreKind::SingBox {
+                    let runtime = engine_traffic.runtime.lock().await;
+                    let rid = runtime.status.running_id;
+                    let fc = runtime.status.failover_count;
+                    drop(runtime);
+                    let mut live = engine_traffic.live_stats.lock().await;
+                    live.connected = true;
+                    live.running_id = rid;
+                    live.failover_count = fc;
                     continue;
+                } else {
+                    let clash = (running.clash_port, running.clash_secret.clone());
+                    drop(core_guard);
+                    let runtime = engine_traffic.runtime.lock().await;
+                    (
+                        Some(clash),
+                        runtime.status.failover_count,
+                        runtime.status.running_id,
+                        false,
+                    )
                 }
-                let clash = (running.clash_port, running.clash_secret.clone());
-                drop(core_guard);
-
-                let runtime = engine_traffic.runtime.lock().await;
-                (clash, runtime.status.failover_count, runtime.status.running_id)
             };
 
-            if let Ok(snap) = clash_fetch_traffic(&client, clash_info.0, &clash_info.1).await {
+            if core_died {
+                handle_unexpected_core_exit(&app_traffic, &engine_traffic).await;
+                continue;
+            }
+
+            let Some((clash_port, clash_secret)) = clash_info else {
+                continue;
+            };
+
+            if let Ok(snap) = clash_fetch_traffic(&client, clash_port, &clash_secret).await {
                 let (down_bps, up_bps) = {
                     let mut core_guard = engine_traffic.core.lock().await;
                     if let Some(running) = core_guard.as_mut() {
@@ -71,10 +148,33 @@ pub fn spawn_background_monitors(app: AppHandle, engine: Arc<SharedEngine>) {
                 live.active_connections = snap.active_connections;
                 live.failover_count = failover_count;
             }
+
+            // Refresh live tunnel RTT every 10s so the main ping pill shows real active latency
+            if tick % 5 == 0 {
+                if let Some(rid) = running_id {
+                    let tag = node_tag(rid);
+                    if let Ok(ms) = clash_test_delay(
+                        &client,
+                        clash_port,
+                        &clash_secret,
+                        &tag,
+                        HEALTH_PROBE_URL,
+                        2800,
+                    )
+                    .await
+                    {
+                        let mut live = engine_traffic.live_stats.lock().await;
+                        if live.connected && live.running_id == Some(rid) {
+                            live.latency_ms = Some(ms);
+                        }
+                    }
+                }
+            }
         }
     });
 
     // 2. Silent Zero-Drop Self-Healing Watchdog (every 45s)
+    let app_wd = app.clone();
     tauri::async_runtime::spawn(async move {
         let client = build_local_api_client();
         let mut consecutive_failures: u32 = 0;
@@ -86,9 +186,7 @@ pub fn spawn_background_monitors(app: AppHandle, engine: Arc<SharedEngine>) {
 
             let context = {
                 let persisted = engine.persisted.lock().await;
-                if !persisted.preferences.auto_failover {
-                    continue;
-                }
+                let auto_failover = persisted.preferences.auto_failover;
                 let profiles = persisted.profiles.clone();
                 drop(persisted);
 
@@ -109,7 +207,12 @@ pub fn spawn_background_monitors(app: AppHandle, engine: Arc<SharedEngine>) {
                 let Some(running) = core_guard.as_mut() else {
                     continue;
                 };
-                if running.kind != CoreKind::SingBox || !running.is_alive() {
+                if !running.is_alive() {
+                    drop(core_guard);
+                    handle_unexpected_core_exit(&app_wd, &engine).await;
+                    continue;
+                }
+                if !auto_failover || running.kind != CoreKind::SingBox {
                     continue;
                 }
                 (

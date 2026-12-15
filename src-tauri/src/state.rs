@@ -221,6 +221,17 @@ pub fn load_persisted_state(paths: &SutemiPaths) -> PersistedState {
             },
         );
     }
+    state.profiles.retain_mut(crate::parser::sanitize_profile_legacy);
+    if !state.preferences.mode.eq_ignore_ascii_case("tun") {
+        state.preferences.mode = "proxy".to_string();
+    } else {
+        state.preferences.mode = "tun".to_string();
+    }
+    if let Some(sel) = state.selected_profile_id {
+        if !state.profiles.iter().any(|p| p.id == sel) {
+            state.selected_profile_id = state.profiles.first().map(|p| p.id);
+        }
+    }
     let max_profile_id = state.profiles.iter().map(|p| p.id).max().unwrap_or(0);
     if state.next_profile_id <= max_profile_id {
         state.next_profile_id = max_profile_id + 1;

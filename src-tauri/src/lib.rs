@@ -14,8 +14,9 @@ pub mod types;
 
 use crate::config_builder::{build_singbox_config, build_xray_config, compute_standby_pool};
 use crate::core_manager::{
-    build_local_api_client, detect_core_version, generate_session_secret, pick_free_port,
-    push_log, spawn_core_process, validate_singbox_config, wait_for_core_ready, RunningCore,
+    build_local_api_client, detect_core_version, generate_session_secret, is_port_bind_error,
+    is_process_elevated, pick_free_port, push_log, spawn_core_process, validate_singbox_config,
+    wait_for_core_ready, RunningCore,
 };
 use crate::proxy_guard::{
     disable_system_proxy, enable_system_proxy, install_console_ctrl_handler,
@@ -28,7 +29,8 @@ use crate::types::{
     CoreKind, EngineMeta, FullSnapshot, LiveStats, PersistedState, SmartSubMeta, TunnelStatus,
 };
 use chrono::Utc;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -58,6 +60,7 @@ impl Default for RuntimeState {
                 wintun_available: false,
                 core_path: String::new(),
                 is_preview: false,
+                is_admin: is_process_elevated(),
             },
             status: TunnelStatus {
                 state: "stopped".into(),
@@ -85,6 +88,8 @@ pub struct SharedEngine {
     pub core: Mutex<Option<RunningCore>>,
     pub live_stats: Mutex<LiveStats>,
     pub scan_cancel: Mutex<Option<CancellationToken>>,
+    pub ai_check_cancel: Mutex<Option<CancellationToken>>,
+    pub ai_check_generation: AtomicU64,
     pub logs: Arc<StdMutex<VecDeque<String>>>,
 }
 
@@ -100,7 +105,17 @@ impl SharedEngine {
             core: Mutex::new(None),
             live_stats: Mutex::new(LiveStats::default()),
             scan_cancel: Mutex::new(None),
+            ai_check_cancel: Mutex::new(None),
+            ai_check_generation: AtomicU64::new(0),
             logs,
+        }
+    }
+
+    pub async fn cancel_active_ai_check(&self) {
+        self.ai_check_generation.fetch_add(1, Ordering::SeqCst);
+        let mut slot = self.ai_check_cancel.lock().await;
+        if let Some(tok) = slot.take() {
+            tok.cancel();
         }
     }
 
@@ -150,6 +165,7 @@ impl SharedEngine {
             wintun_available: wintun_ok,
             core_path,
             is_preview: false,
+            is_admin: is_process_elevated(),
         };
         if !core_version.is_empty() {
             rt.status.version = core_version;
@@ -207,6 +223,7 @@ impl SharedEngine {
     }
 
     pub async fn disconnect_inner(&self) -> Result<(), String> {
+        self.cancel_active_ai_check().await;
         {
             let mut core_guard = self.core.lock().await;
             if let Some(mut running) = core_guard.take() {
@@ -258,6 +275,19 @@ impl SharedEngine {
             .ok_or_else(|| format!("Server profile #{profile_id} not found"))?;
 
         let want_tun = prefs.mode.eq_ignore_ascii_case("tun");
+        if want_tun && !is_process_elevated() {
+            return Err(
+                "TUN_REQUIRES_ADMIN: Administrator privileges are required for TUN Mode. Elevate Sutemi or switch to System Proxy."
+                    .into(),
+            );
+        }
+        if want_tun && !self.paths.has_wintun() {
+            return Err(
+                "TUN Mode requires wintun.dll in runtime/core/. Run setup.ps1."
+                    .into(),
+            );
+        }
+
         let core_kind = if want_tun {
             CoreKind::SingBox
         } else {
@@ -286,13 +316,14 @@ impl SharedEngine {
         // Stop any existing tunnel cleanly before starting the new one
         self.disconnect_inner().await?;
 
-        let mixed_port = pick_free_port()?;
-        let clash_port = pick_free_port()?;
+        let mut mixed_port = pick_free_port()?;
+        let mut clash_port = pick_free_port()?;
         let clash_secret = generate_session_secret();
 
+        let mut active_pool: Vec<crate::types::ServerProfile> = profiles.clone();
         let (mut config_json, mut standby_ids) = match actual_kind {
             CoreKind::SingBox => build_singbox_config(
-                &profiles,
+                &active_pool,
                 profile_id,
                 &prefs,
                 mixed_port,
@@ -302,7 +333,7 @@ impl SharedEngine {
             )?,
             CoreKind::Xray => {
                 let cfg = build_xray_config(&target, &prefs, mixed_port)?;
-                let (standby, _) = compute_standby_pool(&profiles, profile_id);
+                let (standby, _) = compute_standby_pool(&active_pool, profile_id);
                 (cfg, standby)
             }
         };
@@ -316,12 +347,43 @@ impl SharedEngine {
                     push_log(
                         &self.logs,
                         format!(
-                            "Standby pool config check failed ({first_err}); falling back to selected server only"
+                            "Standby pool config check failed ({first_err}); filtering invalid standby nodes..."
                         ),
                     );
-                    let single_slice = std::slice::from_ref(&target);
-                    let (single_cfg, _) = build_singbox_config(
-                        single_slice,
+                    let mut valid_pool: Vec<crate::types::ServerProfile> =
+                        vec![target.clone()];
+                    for sid in &standby_ids {
+                        if let Some(cand) = profiles.iter().find(|p| p.id == *sid) {
+                            let test_slice = [target.clone(), cand.clone()];
+                            if let Ok((test_cfg, _)) = build_singbox_config(
+                                &test_slice,
+                                profile_id,
+                                &prefs,
+                                mixed_port,
+                                clash_port,
+                                &clash_secret,
+                                want_tun,
+                            ) {
+                                if write_json_atomic(&self.paths.runtime_config_file, &test_cfg)
+                                    .is_ok()
+                                    && validate_singbox_config(
+                                        &bin_path,
+                                        &self.paths.runtime_config_file,
+                                    )
+                                    .await
+                                    .is_ok()
+                                {
+                                    valid_pool.push(cand.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    // Keep only validated pool nodes (and exclude unvalidated others from pool)
+                    let valid_ids: HashSet<i64> = valid_pool.iter().map(|p| p.id).collect();
+                    active_pool.retain(|p| valid_ids.contains(&p.id));
+                    let (rebuilt_cfg, rebuilt_standby) = build_singbox_config(
+                        &active_pool,
                         profile_id,
                         &prefs,
                         mixed_port,
@@ -329,7 +391,7 @@ impl SharedEngine {
                         &clash_secret,
                         want_tun,
                     )?;
-                    write_json_atomic(&self.paths.runtime_config_file, &single_cfg)?;
+                    write_json_atomic(&self.paths.runtime_config_file, &rebuilt_cfg)?;
                     if let Err(single_err) =
                         validate_singbox_config(&bin_path, &self.paths.runtime_config_file).await
                     {
@@ -338,8 +400,8 @@ impl SharedEngine {
                             target.name
                         ));
                     }
-                    config_json = single_cfg;
-                    standby_ids.clear();
+                    config_json = rebuilt_cfg;
+                    standby_ids = rebuilt_standby;
                 } else {
                     return Err(format!(
                         "Selected server '{}' has an invalid sing-box config: {first_err}",
@@ -349,41 +411,79 @@ impl SharedEngine {
             }
         }
 
-        push_log(
-            &self.logs,
-            format!(
-                "Starting {} for '{}' ({}:{}) mode={} mixed=127.0.0.1:{} clash=127.0.0.1:{}",
-                actual_kind.as_str(),
-                target.name,
-                target.address,
-                target.port,
-                if want_tun { "tun" } else { "proxy" },
-                mixed_port,
-                clash_port
-            ),
-        );
-
-        let mut running = spawn_core_process(
-            actual_kind,
-            &bin_path,
-            &self.paths.runtime_config_file,
-            &config_json,
-            mixed_port,
-            clash_port,
-            clash_secret,
-            Arc::clone(&self.logs),
-        )?;
-
         let client = build_local_api_client();
-        if let Err(e) = wait_for_core_ready(&mut running, &client, &self.logs, 7000).await {
-            running.stop().await;
-            if want_tun {
-                return Err(format!(
-                    "TUN mode failed to start (Administrator privileges and wintun.dll required): {e}"
-                ));
+        let mut running = {
+            let mut attempt = 0u8;
+            loop {
+                attempt += 1;
+                push_log(
+                    &self.logs,
+                    format!(
+                        "Starting {} for '{}' ({}:{}) mode={} mixed=127.0.0.1:{} clash=127.0.0.1:{}",
+                        actual_kind.as_str(),
+                        target.name,
+                        target.address,
+                        target.port,
+                        if want_tun { "tun" } else { "proxy" },
+                        mixed_port,
+                        clash_port
+                    ),
+                );
+
+                let start_res = spawn_core_process(
+                    actual_kind,
+                    &bin_path,
+                    &self.paths.runtime_config_file,
+                    &config_json,
+                    mixed_port,
+                    clash_port,
+                    clash_secret.clone(),
+                    Arc::clone(&self.logs),
+                );
+
+                let mut proc = match start_res {
+                    Ok(c) => c,
+                    Err(e) => return Err(e),
+                };
+
+                match wait_for_core_ready(&mut proc, &client, &self.logs, 7000).await {
+                    Ok(()) => break proc,
+                    Err(e) => {
+                        proc.stop().await;
+                        if attempt == 1 && is_port_bind_error(&e) {
+                            mixed_port = pick_free_port()?;
+                            clash_port = pick_free_port()?;
+                            config_json = match actual_kind {
+                                CoreKind::SingBox => {
+                                    build_singbox_config(
+                                        &active_pool,
+                                        profile_id,
+                                        &prefs,
+                                        mixed_port,
+                                        clash_port,
+                                        &clash_secret,
+                                        want_tun,
+                                    )?
+                                    .0
+                                }
+                                CoreKind::Xray => build_xray_config(&target, &prefs, mixed_port)?,
+                            };
+                            push_log(
+                                &self.logs,
+                                format!("Port bind conflict detected; retrying on {mixed_port}/{clash_port}"),
+                            );
+                            continue;
+                        }
+                        if want_tun {
+                            return Err(format!(
+                                "TUN mode failed to start (Administrator privileges and wintun.dll required): {e}"
+                            ));
+                        }
+                        return Err(e);
+                    }
+                }
             }
-            return Err(e);
-        }
+        };
 
         let endpoint = running.proxy_endpoint();
         let clash_ep = if actual_kind == CoreKind::SingBox {
@@ -496,6 +596,12 @@ pub fn run() {
         return;
     }
 
+    let enable_tun_arg = std::env::args().any(|a| a == "--enable-tun");
+    if enable_tun_arg {
+        // Give unelevated parent process a brief window to exit cleanly and release single-instance lock
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+
     // Install panic hook & Windows console control handler for Proxy Deadman Switch
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -518,7 +624,7 @@ pub fn run() {
                 let _ = win.set_focus();
             }
         }))
-        .setup(|app| {
+        .setup(move |app| {
             let resource_dir = app.path().resource_dir().ok();
             let paths = SutemiPaths::resolve(resource_dir);
 
@@ -539,6 +645,13 @@ pub fn run() {
             let handle_init = app.handle().clone();
             let eng_init = Arc::clone(&engine);
             tauri::async_runtime::spawn(async move {
+                if enable_tun_arg && is_process_elevated() && eng_init.paths.has_wintun() {
+                    {
+                        let mut p = eng_init.persisted.lock().await;
+                        p.preferences.mode = "tun".into();
+                    }
+                    eng_init.persist_now().await;
+                }
                 eng_init.probe_core_environment().await;
                 let snap = eng_init.build_snapshot(None).await;
                 let _ = handle_init.emit("app:state-changed", &snap);
@@ -585,6 +698,7 @@ pub fn run() {
             commands::app_delete_group,
             commands::app_get_logs,
             commands::app_restart_engine,
+            commands::app_relaunch_elevated,
             commands::app_run_network_doctor,
             commands::app_apply_doctor_profile,
         ]);

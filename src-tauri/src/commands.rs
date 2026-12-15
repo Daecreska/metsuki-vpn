@@ -1,9 +1,9 @@
 use crate::ai_radar::{measure_tunnel_speed, run_ai_trust_radar};
-use crate::core_manager::push_log;
+use crate::core_manager::{is_process_elevated, push_log, relaunch_as_admin};
 use crate::country::country_tier_score;
 use crate::network_doctor::run_network_doctor;
 use crate::network_probe::{race_top_candidates, run_latency_scan, run_speed_ip_scan};
-use crate::parser::{sync_country_prefix_in_name, MAX_FAST_PING_MS};
+use crate::parser::{is_cdn_front_ip, sync_country_prefix_in_name, MAX_FAST_PING_MS};
 use crate::proxy_guard::disable_system_proxy;
 use crate::state::builtin_sources;
 use crate::subscription::{import_from_url_candidates, import_text_or_url};
@@ -14,7 +14,9 @@ use crate::types::{
 use crate::SharedEngine;
 use chrono::Utc;
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio_util::sync::CancellationToken;
@@ -93,8 +95,9 @@ pub async fn app_connect_fastest(
             _ => 5_000,
         };
         let quarantine_penalty = if p.quarantined { 10_000 } else { 0 };
+        let cdn_penalty = if is_cdn_front_ip(&p.address) { 80 } else { 0 };
         let tier_bonus = country_tier_score(&p.country) as i64 * 2;
-        lat + quarantine_penalty - tier_bonus
+        lat + quarantine_penalty + cdn_penalty - tier_bonus
     });
 
     push_log(
@@ -153,6 +156,12 @@ pub async fn app_set_mode(
     if normalized == "tun" && !engine.paths.has_wintun() {
         return Err("TUN Mode requires wintun.dll in runtime/core/. Run setup.ps1.".into());
     }
+    if normalized == "tun" && !is_process_elevated() {
+        return Err(
+            "TUN_REQUIRES_ADMIN: Administrator privileges are required for TUN Mode. Click 'Restart as Administrator' to elevate Sutemi."
+                .into(),
+        );
+    }
 
     {
         let mut p = engine.persisted.lock().await;
@@ -176,6 +185,26 @@ pub async fn app_set_mode(
     let snap = engine.build_snapshot(None).await;
     let _ = app.emit("app:state-changed", &snap);
     Ok(snap)
+}
+
+#[tauri::command]
+pub async fn app_relaunch_elevated(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+) -> Result<bool, String> {
+    if !engine.paths.has_wintun() {
+        return Err("TUN Mode requires wintun.dll in runtime/core/. Run setup.ps1.".into());
+    }
+    engine.disconnect_inner().await?;
+
+    relaunch_as_admin()?;
+
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        handle.exit(0);
+    });
+    Ok(true)
 }
 
 #[tauri::command]
@@ -525,6 +554,7 @@ pub async fn app_test_latency(
     engine: State<'_, Arc<SharedEngine>>,
     group_id: Option<i64>,
     profile_ids: Option<Vec<i64>>,
+    prune_dead: Option<bool>,
     prune_slow: Option<bool>,
 ) -> Result<FullSnapshot, String> {
     let singbox_bin = engine
@@ -557,7 +587,8 @@ pub async fn app_test_latency(
         return Err("No servers selected for latency probe".into());
     }
 
-    let should_prune = prune_slow.unwrap_or_else(|| targets.len() > 1);
+    let should_prune_dead = prune_dead.unwrap_or_else(|| targets.len() > 1);
+    let should_prune_slow = prune_slow == Some(true) && fast_limit_on;
 
     let cancel = CancellationToken::new();
     {
@@ -609,19 +640,21 @@ pub async fn app_test_latency(
         let mut dead_removed = 0usize;
         let mut slow_removed = 0usize;
 
-        if should_prune && !scan.cancelled {
+        if (should_prune_dead || should_prune_slow) && !scan.cancelled {
             let mut prune_ids: HashSet<i64> = HashSet::new();
 
-            // 1. Delete only genuinely dead (Timeout / Error / Dead) nodes, NEVER the active running_id
-            for (&id, &ms) in &scan.results {
-                if ms <= 0 && Some(id) != running_id {
-                    prune_ids.insert(id);
+            // 1. Delete only genuinely dead (Timeout / Error / Dead) nodes when requested, NEVER the active running_id
+            if should_prune_dead {
+                for (&id, &ms) in &scan.results {
+                    if ms <= 0 && Some(id) != running_id {
+                        prune_ids.insert(id);
+                    }
                 }
+                dead_removed = prune_ids.len();
             }
-            dead_removed = prune_ids.len();
 
-            // 2. Do NOT delete working >150ms nodes if fewer than 10 fast (<=150ms) servers would remain
-            if fast_limit_on {
+            // 2. Only trim working >MAX_FAST_PING_MS nodes when caller explicitly asks to prune slow nodes
+            if should_prune_slow {
                 let fast_survivors = p
                     .profiles
                     .iter()
@@ -808,6 +841,20 @@ pub async fn app_check_ai(
     engine: State<'_, Arc<SharedEngine>>,
     with_speed: Option<bool>,
 ) -> Result<AiCheckReport, String> {
+    let core_alive = {
+        let mut core_guard = engine.core.lock().await;
+        core_guard
+            .as_mut()
+            .map(|c| c.is_alive() && c.mixed_port > 0)
+            .unwrap_or(false)
+    };
+    if !core_alive {
+        let _ = engine.disconnect_inner().await;
+        let snap = engine.build_snapshot(None).await;
+        let _ = app.emit("app:state-changed", &snap);
+        return Err("Tunnel core is not running. Reconnect to check AI & speed.".into());
+    }
+
     let (proxy_url, running_id) = {
         let rt = engine.runtime.lock().await;
         if rt.status.state != "running" {
@@ -816,7 +863,36 @@ pub async fn app_check_ai(
         (format!("http://{}", rt.proxy_endpoint), rt.status.running_id)
     };
 
-    let report = run_ai_trust_radar(&proxy_url, running_id, with_speed.unwrap_or(false)).await?;
+    engine.cancel_active_ai_check().await;
+    let my_gen = engine.ai_check_generation.load(Ordering::SeqCst);
+    let cancel = CancellationToken::new();
+    {
+        let mut slot = engine.ai_check_cancel.lock().await;
+        *slot = Some(cancel.clone());
+    }
+
+    let res = run_ai_trust_radar(&proxy_url, running_id, with_speed.unwrap_or(false), &cancel).await;
+
+    {
+        if engine.ai_check_generation.load(Ordering::SeqCst) == my_gen {
+            let mut slot = engine.ai_check_cancel.lock().await;
+            *slot = None;
+        }
+    }
+
+    let report = res?;
+
+    if engine.ai_check_generation.load(Ordering::SeqCst) != my_gen || cancel.is_cancelled() {
+        return Err("AI check cancelled due to connection change".into());
+    }
+
+    let still_active = {
+        let rt = engine.runtime.lock().await;
+        rt.status.state == "running" && rt.status.running_id == running_id
+    };
+    if !still_active {
+        return Err("Connection changed during AI check".into());
+    }
 
     if let Some(rid) = running_id {
         let mut p = engine.persisted.lock().await;
@@ -832,10 +908,12 @@ pub async fn app_check_ai(
             if !report.asn.is_empty() {
                 node.asn = report.asn.clone();
             }
-            node.ai_status = report.ai_status;
-            node.ai_trust_score = Some(report.trust_score);
-            node.ai_checked_at = Some(report.checked_at);
-            node.quarantined = report.quarantined;
+            if report.ai_status != crate::types::AiStatus::Unknown {
+                node.ai_status = report.ai_status;
+                node.ai_trust_score = Some(report.trust_score);
+                node.ai_checked_at = Some(report.checked_at);
+                node.quarantined = report.quarantined;
+            }
             if let Some(mbps) = report.download_mbps {
                 node.download_bps = (mbps * 1_000_000.0) as u64;
             }
@@ -853,6 +931,16 @@ pub async fn app_check_ai(
 pub async fn app_measure_speed(
     engine: State<'_, Arc<SharedEngine>>,
 ) -> Result<SpeedMeasureResult, String> {
+    let core_alive = {
+        let mut core_guard = engine.core.lock().await;
+        core_guard
+            .as_mut()
+            .map(|c| c.is_alive() && c.mixed_port > 0)
+            .unwrap_or(false)
+    };
+    if !core_alive {
+        return Err("Tunnel core is not running. Reconnect to measure tunnel speed.".into());
+    }
     let ep = {
         let rt = engine.runtime.lock().await;
         if rt.status.state != "running" {

@@ -17,13 +17,13 @@ html, body {
 
 body {
   min-width: 780px;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .app-shell {
-  height: 100vh;
-  min-height: 620px;
-  padding: 20px 42px 14px;
+  min-height: 100vh;
+  padding: 18px 38px 14px;
   display: flex;
   flex-direction: column;
   background:
@@ -47,20 +47,23 @@ body {
 }
 
 .brand-mark {
-  width: 42px;
-  height: 42px;
-  filter: drop-shadow(0 0 14px rgba(215, 232, 255, 0.34));
+  width: 44px;
+  height: 44px;
+  filter: drop-shadow(0 0 14px rgba(110, 210, 255, 0.36));
   transition: transform 0.3s ease, filter 0.3s ease;
 }
 
 .brand:hover .brand-mark {
   transform: scale(1.05);
-  filter: drop-shadow(0 0 18px rgba(225, 240, 255, 0.52));
+  filter: drop-shadow(0 0 18px rgba(130, 224, 255, 0.56));
 }
 
-.brand-mark svg {
+.brand-mark svg,
+.brand-mark img {
+  display: block;
   width: 100%;
   height: 100%;
+  object-fit: contain;
 }
 
 .brand-name {
@@ -976,6 +979,17 @@ body {
   box-shadow: 0 0 8px #ff8c9eaa;
 }
 
+.ai-chip.error {
+  color: #ffd7b5;
+  border-color: rgba(244, 162, 97, 0.36);
+  background: rgba(244, 162, 97, 0.08);
+}
+
+.ai-chip.error i {
+  background: #f4a261;
+  box-shadow: 0 0 8px #f4a26199;
+}
+
 .ai-chip.unknown {
   color: #a8b1c8;
   border-color: rgba(255, 255, 255, 0.16);
@@ -1817,7 +1831,10 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   font-family: Consolas, monospace;
   font-size: 10px;
   line-height: 1.45;
+  flex: 1;
+  min-height: 100px;
   height: 185px;
+  max-height: 185px;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -1901,6 +1918,12 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   border-color: rgba(255, 140, 158, 0.45);
   background: rgba(255, 140, 158, 0.12);
   color: #ffc2cc;
+}
+
+.node-tag.ai-warn {
+  border-color: rgba(240, 202, 117, 0.45);
+  background: rgba(240, 202, 117, 0.12);
+  color: #fce2a6;
 }
 
 /* Network Doctor Modal */
@@ -2019,4 +2042,81 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   display: flex;
   align-items: center;
   gap: 12px;
+}
+
+@media (max-height: 700px), (max-width: 900px) {
+  .app-shell {
+    padding: 12px 26px 10px;
+  }
+
+  .hero h1 {
+    font-size: 22px;
+    margin: 4px 0 3px;
+  }
+
+  .connect-area {
+    height: 156px;
+  }
+
+  .btn-stage {
+    width: 132px;
+    height: 132px;
+  }
+
+  .connect-btn {
+    width: 114px;
+    height: 114px;
+  }
+
+  .power-svg {
+    width: 36px;
+    height: 36px;
+  }
+
+  .orb {
+    width: 220px;
+    height: 220px;
+  }
+
+  .connect-caption {
+    margin-top: 7px;
+  }
+
+  .server-card {
+    padding: 11px 15px;
+  }
+
+  .mode-wrap {
+    margin-top: 9px;
+  }
+
+  .mode-title {
+    margin-bottom: 5px;
+  }
+
+  .mode {
+    height: 32px;
+  }
+
+  .ai-bar {
+    margin-top: 8px;
+    padding: 7px 11px;
+  }
+
+  .notice-wrap {
+    margin-top: 4px;
+  }
+
+  .modal {
+    padding: 16px 18px 14px;
+  }
+
+  .settings-grid {
+    gap: 7px;
+    margin-bottom: 10px;
+  }
+
+  .setting-row {
+    padding: 9px 12px;
+  }
 }
