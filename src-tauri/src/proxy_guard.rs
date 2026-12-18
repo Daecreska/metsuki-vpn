@@ -6,6 +6,34 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_BYPASS: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local;<local>";
 
+pub fn is_loopback_proxy(server: &str) -> bool {
+    let raw = server.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    raw.split(';').any(|part| {
+        let mut s = part.trim();
+        if let Some((_, rhs)) = s.split_once('=') {
+            s = rhs.trim();
+        }
+        if let Some((_, rhs)) = s.split_once("://") {
+            s = rhs.trim();
+        }
+        let low = s.to_ascii_lowercase();
+        low == "localhost"
+            || low.starts_with("localhost:")
+            || low.starts_with("localhost/")
+            || low == "127.0.0.1"
+            || low.starts_with("127.0.0.1:")
+            || low.starts_with("127.0.0.1/")
+            || low.starts_with("127.")
+            || low == "[::1]"
+            || low.starts_with("[::1]:")
+            || low == "::1"
+            || low.starts_with("::1:")
+    })
+}
+
 pub fn backup_file_path() -> PathBuf {
     resolve_local_data_dir()
         .join("Sutemi")
@@ -110,13 +138,14 @@ mod win_impl {
             .map_err(|e| format!("Cannot open Internet Settings registry: {e}"))?;
 
         let restored = if let Some(backup) = read_json_file::<ProxyBackup>(backup_path) {
-            let orig_enable = if backup.proxy_server.starts_with("127.0.0.1:") {
+            let loopback = is_loopback_proxy(&backup.proxy_server);
+            let orig_enable = if loopback {
                 0u32
             } else {
                 backup.proxy_enable
             };
             let _ = key.set_value("ProxyEnable", &orig_enable);
-            if backup.proxy_server.is_empty() || backup.proxy_server.starts_with("127.0.0.1:") {
+            if backup.proxy_server.is_empty() || loopback {
                 let empty = "";
                 let _ = key.set_value("ProxyServer", &empty);
             } else {
@@ -149,10 +178,7 @@ mod win_impl {
         let (enable, server, override_list, auto_url) =
             read_current_registry().unwrap_or((0, String::new(), String::new(), String::new()));
         let enabled = enable != 0;
-        let stuck_loopback = enabled
-            && (server.contains("127.0.0.1")
-                || server.contains("localhost")
-                || server.contains("[::1]"));
+        let stuck_loopback = enabled && is_loopback_proxy(&server);
         WindowsProxyInspection {
             enabled,
             server,
@@ -254,6 +280,13 @@ pub fn inspect_windows_proxy_state(backup_path: &Path) -> WindowsProxyInspection
 static SHUTDOWN_GUARD_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static WAKE_NOTIFIER: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> =
+    std::sync::OnceLock::new();
+
+pub fn set_wake_notifier(notify: std::sync::Arc<tokio::sync::Notify>) {
+    let _ = WAKE_NOTIFIER.set(notify);
+}
+
 #[cfg(windows)]
 pub fn install_console_ctrl_handler() {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -285,6 +318,10 @@ pub fn install_console_ctrl_handler() {
         let _ = std::thread::Builder::new()
             .name("sutemi-shutdown-guard".into())
             .spawn(|| unsafe {
+                const WM_POWERBROADCAST: u32 = 0x0218;
+                const PBT_APMRESUMESUSPEND: usize = 0x0007;
+                const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
                 unsafe extern "system" fn wnd_proc(
                     hwnd: HWND,
                     msg: u32,
@@ -301,6 +338,14 @@ pub fn install_console_ctrl_handler() {
                                 restore_proxy_emergency_sync();
                             }
                             0
+                        }
+                        WM_POWERBROADCAST => {
+                            if wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMEAUTOMATIC {
+                                if let Some(n) = WAKE_NOTIFIER.get() {
+                                    n.notify_one();
+                                }
+                            }
+                            1
                         }
                         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
                     }
@@ -351,3 +396,20 @@ pub fn install_console_ctrl_handler() {
 
 #[cfg(not(windows))]
 pub fn install_console_ctrl_handler() {}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_proxy;
+
+    #[test]
+    fn detects_loopback_proxy_variants() {
+        assert!(is_loopback_proxy("127.0.0.1:10808"));
+        assert!(is_loopback_proxy("localhost:7890"));
+        assert!(is_loopback_proxy("[::1]:1080"));
+        assert!(is_loopback_proxy("http=127.0.0.1:8080;https=127.0.0.1:8080"));
+        assert!(is_loopback_proxy("socks=localhost:1080"));
+        assert!(!is_loopback_proxy(""));
+        assert!(!is_loopback_proxy("proxy.corp.local:8080"));
+        assert!(!is_loopback_proxy("10.0.0.2:3128"));
+    }
+}

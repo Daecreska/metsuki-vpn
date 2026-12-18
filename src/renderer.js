@@ -45,6 +45,9 @@ let selectedIds = new Set();
 let lastCheckedId = null;
 let lastActionNotice = '';
 let selectedProfileId = Number(localStorage.getItem('sutemi_selected_id') || 0) || null;
+let lastPersistedSelectedId = selectedProfileId ? String(selectedProfileId) : '';
+let serverModalDirty = false;
+let lastBuiltinKey = '';
 let aiReportCache = loadAiReportCache();
 let busy = false;
 let connectingAction = false;
@@ -58,6 +61,7 @@ let aiCheckSeq = 0;
 let checkingAi = false;
 let lastDoctorReport = null;
 let runningDoctor = false;
+let lastBridgeKey = '';
 
 const scanState = {
   active: false,
@@ -115,6 +119,53 @@ function createRefreshSvg() {
   svg.appendChild(p);
   svg.appendChild(poly);
   return svg;
+}
+
+function createCloseSvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2.2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const l1 = document.createElementNS(ns, 'line');
+  l1.setAttribute('x1', '18');
+  l1.setAttribute('y1', '6');
+  l1.setAttribute('x2', '6');
+  l1.setAttribute('y2', '18');
+  const l2 = document.createElementNS(ns, 'line');
+  l2.setAttribute('x1', '6');
+  l2.setAttribute('y1', '6');
+  l2.setAttribute('x2', '18');
+  l2.setAttribute('y2', '18');
+  svg.appendChild(l1);
+  svg.appendChild(l2);
+  return svg;
+}
+
+function persistSelectedId(id) {
+  const nextVal = id ? String(id) : '';
+  if (nextVal === lastPersistedSelectedId) return;
+  lastPersistedSelectedId = nextVal;
+  try {
+    if (nextVal) localStorage.setItem('sutemi_selected_id', nextVal);
+    else localStorage.removeItem('sutemi_selected_id');
+  } catch (_) {}
+}
+
+function isServerModalOpen() {
+  const modal = el('serverModal');
+  return Boolean(modal && modal.classList.contains('open'));
+}
+
+function flushServerModalIfDirty() {
+  if (!serverModalDirty || !appState) return;
+  serverModalDirty = false;
+  renderBuiltinPanel();
+  renderServerList(false);
 }
 
 function isValidStateSnapshot(snap) {
@@ -208,7 +259,11 @@ function applyCountryBadge(node, code, verified = false) {
 }
 
 function renderRateTo(node, bps) {
+  if (!node) return;
   const { value, unit } = formatTrafficParts(bps);
+  const key = `${value} ${unit}`;
+  if (node.dataset.lastRate === key) return;
+  node.dataset.lastRate = key;
   setMetricValue(node, value, unit);
 }
 
@@ -371,6 +426,8 @@ function renderCardPing(profile) {
   const cardBtn = el('cardPingBtn');
   if (!pingEl) return;
 
+  delete pingEl.dataset.lastPingMs;
+
   const isTestingThis = Boolean(
     profile &&
     scanState.active &&
@@ -409,6 +466,7 @@ function renderCardPing(profile) {
   if (fmt.isError) {
     pingEl.textContent = fmt.text;
   } else {
+    if (lat && lat > 0) pingEl.dataset.lastPingMs = String(lat);
     setMetricValue(pingEl, fmt.text, fmt.unit);
   }
 }
@@ -462,7 +520,7 @@ function renderMain() {
   const profile = getActiveProfile();
   if (profile) {
     selectedProfileId = profile.id;
-    localStorage.setItem('sutemi_selected_id', String(profile.id));
+    persistSelectedId(profile.id);
     applyCountryBadge(el('serverFlag'), profile._country || detectCountry(profile.name, profile.address), profile._countryVerified);
     el('serverTitle').textContent = profile.name;
     const parts = [profile.type];
@@ -473,7 +531,7 @@ function renderMain() {
     el('serverMeta').textContent = parts.join(' · ');
   } else {
     selectedProfileId = null;
-    localStorage.removeItem('sutemi_selected_id');
+    persistSelectedId(null);
     applyCountryBadge(el('serverFlag'), 'WW');
     el('serverTitle').textContent = 'No servers added';
     el('serverMeta').textContent = 'Click to add your subscription or URI';
@@ -582,10 +640,95 @@ function renderMain() {
     fastToggle.disabled = lockControls;
   }
 
+  // Routing Mode, DPI Fragment, Mux, WFP Kill Switch, Relay Bridge & TUN Helper Service sync
+  const routingMode = (preferences && preferences.routingMode) || 'global';
+  const routingSeg = el('routingModeSeg');
+  if (routingSeg) {
+    routingSeg.querySelectorAll('button[data-routing]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.routing === routingMode);
+      btn.disabled = lockControls;
+    });
+  }
+
+  const dpiToggle = el('dpiFragmentToggle');
+  if (dpiToggle) {
+    dpiToggle.checked = Boolean(leak.dpiBypassFragment);
+    dpiToggle.disabled = lockControls;
+  }
+  const muxToggle = el('multiplexToggle');
+  if (muxToggle) {
+    muxToggle.checked = Boolean(preferences && preferences.multiplexEnabled);
+    muxToggle.disabled = lockControls;
+  }
+  const ksToggle = el('killSwitchToggle');
+  if (ksToggle) {
+    ksToggle.checked = Boolean(leak.killSwitchStrict);
+    ksToggle.disabled = lockControls;
+  }
+
+  const bridgeSelect = el('relayBridgeSelect');
+  if (bridgeSelect) {
+    const selectedBridge = preferences && preferences.relayBridgeProfileId
+      ? String(preferences.relayBridgeProfileId)
+      : '';
+    const activeId = activeRunId ? Number(activeRunId) : (profile ? Number(profile.id) : 0);
+    const profilesList = Array.isArray(appState.profiles) ? appState.profiles : [];
+    const bridgeKey = [
+      activeId,
+      selectedBridge,
+      profilesList.slice(0, 80).map(p => `${p.id}:${p.name}`).join(','),
+    ].join('|');
+    if (bridgeKey !== lastBridgeKey) {
+      lastBridgeKey = bridgeKey;
+      clearChildren(bridgeSelect);
+      const noneOpt = document.createElement('option');
+      noneOpt.value = '';
+      noneOpt.textContent = 'None (Direct)';
+      bridgeSelect.appendChild(noneOpt);
+      for (const node of profilesList.slice(0, 80)) {
+        const opt = document.createElement('option');
+        opt.value = String(node.id);
+        opt.textContent = node.name.length > 34 ? `${node.name.slice(0, 33)}…` : node.name;
+        if (Number(node.id) === activeId) {
+          opt.disabled = true;
+          opt.textContent += ' (exit)';
+        }
+        bridgeSelect.appendChild(opt);
+      }
+    }
+    bridgeSelect.value = selectedBridge;
+    bridgeSelect.disabled = lockControls;
+  }
+
+  const helperDesc = el('helperServiceDesc');
+  const helperBadge = el('helperServiceBadge');
+  const installHelperBtn = el('installHelperBtn');
+  if (helperBadge && helperDesc && installHelperBtn) {
+    const helperRunning = Boolean(engine && engine.helperServiceRunning);
+    const helperInstalled = Boolean(engine && engine.helperServiceInstalled);
+    if (helperRunning) {
+      helperBadge.textContent = 'RUNNING';
+      helperDesc.textContent = 'Active · TUN Mode & WFP run without UAC prompts';
+      installHelperBtn.textContent = 'Reinstall';
+      installHelperBtn.disabled = lockControls;
+    } else if (helperInstalled) {
+      helperBadge.textContent = 'INSTALLED';
+      helperDesc.textContent = 'Service registered (stopped or starting)';
+      installHelperBtn.textContent = 'Repair Helper';
+      installHelperBtn.disabled = lockControls;
+    } else {
+      helperBadge.textContent = 'OFF';
+      helperDesc.textContent = 'Install once to run TUN Mode & WFP without UAC prompts';
+      installHelperBtn.textContent = 'Install Helper';
+      installHelperBtn.disabled = lockControls;
+    }
+  }
+
   const footerInfo = el('footerInfo');
   if (footerInfo) {
     const coreUpper = String(coreLabel).toUpperCase();
-    footerInfo.textContent = `${coreUpper} CORE · PROXY GUARD`;
+    const wfpTag = engine && engine.wfpKillswitchActive ? ' · WFP' : '';
+    footerInfo.textContent = `${coreUpper} CORE · PROXY GUARD${wfpTag}`;
   }
 }
 
@@ -653,6 +796,14 @@ function renderScanControls() {
   }
   if (speedTestBtn) speedTestBtn.disabled = lockMutations;
   if (connectFastestBtn) connectFastestBtn.disabled = lockMutations || !appState || !(appState.profiles || []).length;
+  const accelBtn = el('accelerateCdnBtn');
+  if (accelBtn) accelBtn.disabled = scanState.active || busy;
+  const rollbackBtn = el('rollbackCdnBtn');
+  if (rollbackBtn) {
+    const hasOptimizedCdn = Boolean(appState && Array.isArray(appState.profiles) && appState.profiles.some(p => Boolean(p.originalAddress)));
+    rollbackBtn.hidden = !hasOptimizedCdn;
+    rollbackBtn.disabled = scanState.active || busy;
+  }
   if (restartEngineBtn) restartEngineBtn.disabled = scanState.active || busy;
   if (importSubmitBtn) importSubmitBtn.disabled = scanState.active || busy;
   if (pasteBtn) pasteBtn.disabled = scanState.active || busy;
@@ -838,7 +989,7 @@ function buildRowElement(p, runId, isConnected) {
     }
     const currentId = Number(row.dataset.profileId);
     selectedProfileId = currentId;
-    localStorage.setItem('sutemi_selected_id', String(currentId));
+    persistSelectedId(currentId);
     renderMain();
     renderVirtualWindow(true);
   });
@@ -882,7 +1033,7 @@ function buildRowElement(p, runId, isConnected) {
     const current = profileById.get(Number(row.dataset.profileId));
     if (!current) return;
     selectedProfileId = current.id;
-    localStorage.setItem('sutemi_selected_id', String(current.id));
+    persistSelectedId(current.id);
     renderMain();
     startLatencyScan([current.id], current.name, false, false);
   });
@@ -908,7 +1059,7 @@ function buildRowElement(p, runId, isConnected) {
 
     runAction(async () => {
       selectedProfileId = current.id;
-      localStorage.setItem('sutemi_selected_id', String(current.id));
+      persistSelectedId(current.id);
       el('serverModal').classList.remove('open');
       connectingAction = true;
       renderMain();
@@ -923,7 +1074,7 @@ function buildRowElement(p, runId, isConnected) {
   const delBtn = document.createElement('button');
   delBtn.className = 'delete-btn';
   delBtn.type = 'button';
-  delBtn.textContent = '×';
+  delBtn.appendChild(createCloseSvg());
   delBtn.title = 'Delete server';
   delBtn.setAttribute('aria-label', `Delete ${p.name}`);
   delBtn.addEventListener('click', e => {
@@ -1100,11 +1251,33 @@ function renderBuiltinPanel() {
   if (!appState || !Array.isArray(appState.builtinSources)) return;
   const grid = el('builtinGrid');
   if (!grid) return;
-  clearChildren(grid);
 
   const groups = appState.groups || [];
   const smartSubs = appState.smartSubs || {};
   const lockMutations = scanState.active || busy;
+
+  const keyParts = [lockMutations ? 1 : 0];
+  for (const src of appState.builtinSources) {
+    const matchedGroup = groups.find(g =>
+      g.sourceId === src.id ||
+      g.url === src.url ||
+      g.name === src.name
+    );
+    const count = matchedGroup ? (groupCounts.get(matchedGroup.id) || 0) : 0;
+    const meta = matchedGroup ? smartSubs[String(matchedGroup.id)] : null;
+    keyParts.push(
+      src.id,
+      matchedGroup ? matchedGroup.id : 0,
+      count,
+      meta && meta.updatedAt ? meta.updatedAt : 0
+    );
+  }
+  const builtinKey = keyParts.join('|');
+  if (builtinKey === lastBuiltinKey && grid.children.length === appState.builtinSources.length) {
+    return;
+  }
+  lastBuiltinKey = builtinKey;
+  clearChildren(grid);
 
   for (const src of appState.builtinSources) {
     const matchedGroup = groups.find(g =>
@@ -1242,9 +1415,14 @@ function renderDoctorReport(report) {
 function renderAll() {
   rebuildStateIndexes();
   renderMain();
-  renderBuiltinPanel();
-  renderServerList(false);
   renderScanControls();
+  if (isServerModalOpen()) {
+    serverModalDirty = false;
+    renderBuiltinPanel();
+    renderServerList(false);
+  } else {
+    serverModalDirty = true;
+  }
 }
 
 async function runAction(fn) {
@@ -1256,8 +1434,12 @@ async function runAction(fn) {
   lastActionNotice = '';
   renderMain();
   renderScanControls();
-  renderBuiltinPanel();
-  renderVirtualWindow(true);
+  if (isServerModalOpen()) {
+    renderBuiltinPanel();
+    renderVirtualWindow(true);
+  } else {
+    serverModalDirty = true;
+  }
   try {
     await fn();
   } catch (err) {
@@ -1306,9 +1488,13 @@ async function startLatencyScan(profileIds, singleName = '', pruneDead = null, p
 
   renderMain();
   renderScanControls();
-  renderBuiltinPanel();
+  if (isServerModalOpen()) {
+    renderBuiltinPanel();
+    renderVirtualWindow(true);
+  } else {
+    serverModalDirty = true;
+  }
   renderCardPing(getActiveProfile());
-  renderVirtualWindow(true);
 
   try {
     const nextState = await window.sutemiUI.testLatency(null, ids, pruneDead, pruneSlow);
@@ -1329,6 +1515,7 @@ async function startLatencyScan(profileIds, singleName = '', pruneDead = null, p
 }
 
 function handleSpeedProgress(progress) {
+  const prevActive = scanState.active;
   scanState.kind = 'speed_ip';
   scanState.active = Boolean(progress.scanning);
   scanState.single = false;
@@ -1341,16 +1528,19 @@ function handleSpeedProgress(progress) {
     scanState.targetSet = new Set(progress.targetIds.map(Number));
   }
 
-  renderMain();
+  if (!progress.scanning || prevActive !== scanState.active) {
+    renderMain();
+  }
   renderScanControls();
   if (progress.scanning) {
-    updateVisibleScanRows();
+    if (isServerModalOpen()) updateVisibleScanRows();
   } else {
     scanState.kind = 'latency';
     scanState.targetSet.clear();
     scanState.activeSet.clear();
     showToast(progress.cancelled ? 'Speed & IP scan stopped' : 'Speed & Exit IP scan complete');
-    renderVirtualWindow(true);
+    if (isServerModalOpen()) renderVirtualWindow(true);
+    else serverModalDirty = true;
   }
 }
 
@@ -1422,6 +1612,7 @@ window.sutemiUI.onLatencyProgress(progress => {
     return;
   }
 
+  const prevScanning = scanState.active;
   scanState.justDoneSet.clear();
   const delta = progress.deltaCompleted || progress.completed;
   if (delta && typeof delta === 'object') {
@@ -1445,16 +1636,32 @@ window.sutemiUI.onLatencyProgress(progress => {
     scanState.targetSet = new Set(progress.targetIds.map(Number));
   }
 
-  renderMain();
-  renderScanControls();
-  renderCardPing(getActiveProfile());
+  const modalOpen = isServerModalOpen();
+  const activeProfile = getActiveProfile();
 
   if (progress.scanning) {
-    updateVisibleScanRows();
+    if (!prevScanning) renderMain();
+    renderScanControls();
+    if (
+      activeProfile &&
+      (scanState.single ||
+        (delta && Object.prototype.hasOwnProperty.call(delta, String(activeProfile.id))) ||
+        scanState.activeSet.has(activeProfile.id))
+    ) {
+      renderCardPing(activeProfile);
+    }
+    if (modalOpen) updateVisibleScanRows();
   } else {
+    renderMain();
+    renderScanControls();
+    renderCardPing(activeProfile);
     scanState.orderMap.clear();
-    virtualState.items = getFilteredProfiles();
-    renderVirtualWindow(true);
+    if (modalOpen) {
+      virtualState.items = getFilteredProfiles();
+      renderVirtualWindow(true);
+    } else {
+      serverModalDirty = true;
+    }
 
     if (progress.cancelled) {
       showToast(`Scan stopped (${scanState.done}/${scanState.total})`);
@@ -1471,7 +1678,7 @@ window.sutemiUI.onLatencyProgress(progress => {
     justDoneTimer = setTimeout(() => {
       justDoneTimer = null;
       scanState.justDoneSet.clear();
-      renderVirtualWindow(true);
+      if (isServerModalOpen()) renderVirtualWindow(true);
     }, 450);
   }
 });
@@ -1493,6 +1700,7 @@ el('connectBtn').addEventListener('click', () => {
   const profile = getActiveProfile();
   if (!profile) {
     el('serverModal').classList.add('open');
+    flushServerModalIfDirty();
     showToast('Add a server subscription or URI first');
     return;
   }
@@ -1522,14 +1730,24 @@ document.querySelectorAll('.mode').forEach(btn => {
 el('openServers').addEventListener('click', e => {
   if (e.target.closest('#cardPingBtn')) return;
   el('serverModal').classList.add('open');
-  renderServerList(false);
+  if (serverModalDirty) {
+    flushServerModalIfDirty();
+  } else {
+    renderBuiltinPanel();
+    renderServerList(false);
+  }
 });
 
 el('openServers').addEventListener('keydown', e => {
   if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
     el('serverModal').classList.add('open');
-    renderServerList(false);
+    if (serverModalDirty) {
+      flushServerModalIfDirty();
+    } else {
+      renderBuiltinPanel();
+      renderServerList(false);
+    }
   }
 });
 
@@ -1559,10 +1777,12 @@ el('applyDoctorBtn').addEventListener('click', () => {
   runAction(async () => {
     applyStateSnapshot(await window.sutemiUI.applyDoctorProfile(
       Boolean(lastDoctorReport.recommendedStrictTls),
-      Boolean(lastDoctorReport.stuckProxyDetected)
+      Boolean(lastDoctorReport.stuckProxyDetected),
+      Boolean(lastDoctorReport.recommendedDpiFragment),
+      lastDoctorReport.recommendedTunMtu ?? null
     ));
     el('doctorModal').classList.remove('open');
-    showToast('Recommended network fixes applied');
+    showToast('Recommended network & MTU fixes applied');
   });
 });
 
@@ -1602,6 +1822,85 @@ el('leakAdsToggle').addEventListener('change', e => {
     showToast(e.target.checked ? 'Leak Guard: DNS Ad & Tracker blocking enabled' : 'DNS Ad blocking disabled');
   });
 });
+
+const routingSegEl = el('routingModeSeg');
+if (routingSegEl) {
+  routingSegEl.querySelectorAll('button[data-routing]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const targetMode = btn.dataset.routing || 'global';
+      if (appState && appState.preferences && appState.preferences.routingMode === targetMode) return;
+      runAction(async () => {
+        applyStateSnapshot(await window.sutemiUI.setRoutingMode(targetMode));
+        const label = targetMode === 'smart_bypass'
+          ? 'Smart Bypass (LAN/RU Direct + QUIC)'
+          : targetMode === 'ai_only'
+            ? 'AI-Only Split Tunneling'
+            : 'Global Tunnel';
+        showToast(`Routing Mode: ${label}`);
+      });
+    });
+  });
+}
+
+const relayBridgeEl = el('relayBridgeSelect');
+if (relayBridgeEl) {
+  relayBridgeEl.addEventListener('change', e => {
+    const val = String(e.target.value || '').trim();
+    runAction(async () => {
+      applyStateSnapshot(await window.sutemiUI.updatePreferences(
+        val
+          ? { relayBridgeProfileId: Number(val), clearRelayBridge: false }
+          : { relayBridgeProfileId: null, clearRelayBridge: true }
+      ));
+      showToast(val ? 'Relay Bridge (Double-Hop) configured' : 'Relay Bridge disabled (Direct)');
+    });
+  });
+}
+
+const dpiFragEl = el('dpiFragmentToggle');
+if (dpiFragEl) {
+  dpiFragEl.addEventListener('change', e => {
+    const enabled = Boolean(e.target.checked);
+    runAction(async () => {
+      applyStateSnapshot(await window.sutemiUI.updatePreferences({ dpiBypassFragment: enabled }));
+      showToast(enabled ? 'TLS ClientHello Fragmentation enabled' : 'TLS Fragmentation disabled');
+    });
+  });
+}
+
+const muxEl = el('multiplexToggle');
+if (muxEl) {
+  muxEl.addEventListener('change', e => {
+    const enabled = Boolean(e.target.checked);
+    runAction(async () => {
+      applyStateSnapshot(await window.sutemiUI.updatePreferences({ multiplexEnabled: enabled }));
+      showToast(enabled ? 'h2mux multiplexing enabled' : 'Multiplexing disabled');
+    });
+  });
+}
+
+const ksEl = el('killSwitchToggle');
+if (ksEl) {
+  ksEl.addEventListener('change', e => {
+    const enabled = Boolean(e.target.checked);
+    runAction(async () => {
+      applyStateSnapshot(await window.sutemiUI.toggleKillSwitch(enabled));
+      showToast(enabled ? 'WFP Kill Switch enabled' : 'WFP Kill Switch disabled');
+    });
+  });
+}
+
+const installHelperBtnEl = el('installHelperBtn');
+if (installHelperBtnEl) {
+  installHelperBtnEl.addEventListener('click', () => {
+    runAction(async () => {
+      showToast('Requesting one-time UAC elevation to install SutemiHelper...');
+      applyStateSnapshot(await window.sutemiUI.installHelperService());
+      const helperOk = Boolean(appState && appState.engine && appState.engine.helperServiceRunning);
+      showToast(helperOk ? 'SutemiHelper service active — TUN ready without UAC' : 'SutemiHelper registration finished');
+    });
+  });
+}
 
 el('restartEngineBtn').addEventListener('click', () => {
   runAction(async () => {
@@ -1676,7 +1975,12 @@ el('checkAiBtn').addEventListener('click', async () => {
 
       renderAiReport(report);
       renderMain();
-      renderServerList(false);
+      if (isServerModalOpen()) {
+        serverModalDirty = false;
+        renderServerList(false);
+      } else {
+        serverModalDirty = true;
+      }
 
       if (report.quarantined) {
         showToast(`AI access limited on this exit (${report.trustScore}/${report.maxScore})`);
@@ -1790,6 +2094,35 @@ el('speedTestBtn').addEventListener('click', () => {
   });
 });
 
+const accelerateCdnBtnEl = el('accelerateCdnBtn');
+if (accelerateCdnBtnEl) {
+  accelerateCdnBtnEl.addEventListener('click', () => {
+    if (scanState.active || busy) return;
+    runAction(async () => {
+      showToast('Benchmarking 56 Cloudflare & Fastly Anycast IPs...');
+      const report = await window.sutemiUI.optimizeCdnIps();
+      applyStateSnapshot(await window.sutemiUI.getState());
+      const top = report && Array.isArray(report.bestIps) && report.bestIps[0];
+      if (top) {
+        showToast(`CDN edge ${top.ip} (${top.rttMs} ms, ${top.mbps} Mbps) applied to ${report.updatedProfiles} node(s)`);
+      } else {
+        showToast('CDN IP optimization complete');
+      }
+    });
+  });
+}
+
+const rollbackCdnBtnEl = el('rollbackCdnBtn');
+if (rollbackCdnBtnEl) {
+  rollbackCdnBtnEl.addEventListener('click', () => {
+    if (scanState.active || busy) return;
+    runAction(async () => {
+      applyStateSnapshot(await window.sutemiUI.rollbackCdn());
+      showToast('Restored original server addresses on CDN profiles');
+    });
+  });
+}
+
 el('cancelPingBtn').addEventListener('click', () => {
   el('cancelPingBtn').disabled = true;
   window.sutemiUI.cancelLatency().catch(() => {});
@@ -1866,9 +2199,9 @@ window.addEventListener('keydown', e => {
   }
 });
 
-// Live traffic speed & latency polling (1.5s)
-setInterval(async () => {
-  if (livePolling || !appState) return;
+// Live traffic speed & latency polling (1.5s, paused when hidden)
+async function pollLiveStats() {
+  if (document.hidden || livePolling || !appState) return;
   if (!isConnectedState(appState.status && appState.status.state)) return;
   livePolling = true;
   try {
@@ -1881,14 +2214,31 @@ setInterval(async () => {
         if (active && Number(active.id) === Number(live.runningId)) {
           active.latency = live.latencyMs;
         }
-        setMetricValue(el('pingValue'), String(live.latencyMs), 'ms');
+        const pingEl = el('pingValue');
+        const nextPing = String(live.latencyMs);
+        if (pingEl && pingEl.dataset.lastPingMs !== nextPing) {
+          pingEl.dataset.lastPingMs = nextPing;
+          setMetricValue(pingEl, nextPing, 'ms');
+        }
       }
     }
   } catch (_) {
   } finally {
     livePolling = false;
   }
-}, 1500);
+}
+
+function syncVisibilityState() {
+  document.body.classList.toggle('app-hidden', Boolean(document.hidden));
+  if (!document.hidden && appState && isConnectedState(appState.status && appState.status.state)) {
+    pollLiveStats();
+  }
+}
+
+document.addEventListener('visibilitychange', syncVisibilityState);
+syncVisibilityState();
+
+setInterval(pollLiveStats, 1500);
 
 // Initial hydration
 (async function init() {

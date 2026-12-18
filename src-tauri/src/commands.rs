@@ -1,15 +1,21 @@
 use crate::ai_radar::{measure_tunnel_speed, run_ai_trust_radar};
+use crate::cdn_optimizer::{
+    apply_optimized_cdn_ips, benchmark_anycast_ips, rollback_cdn_ips, CdnOptimizeReport,
+};
 use crate::core_manager::{is_process_elevated, push_log, relaunch_as_admin};
 use crate::country::country_tier_score;
+use crate::helper_service::{install_helper_service_with_uac, query_helper_status};
 use crate::network_doctor::run_network_doctor;
 use crate::network_probe::{race_top_candidates, run_latency_scan, run_speed_ip_scan};
-use crate::parser::{is_cdn_front_ip, sync_country_prefix_in_name, MAX_FAST_PING_MS};
+use crate::parser::{
+    is_cdn_front_ip, profile_dedup_key, sync_country_prefix_in_name, MAX_FAST_PING_MS,
+};
 use crate::proxy_guard::disable_system_proxy;
 use crate::state::builtin_sources;
 use crate::subscription::{import_from_url_candidates, import_text_or_url};
 use crate::types::{
-    AiCheckReport, CoreKind, FullSnapshot, LiveStats, NetworkDoctorReport, ServerGroup,
-    ServerProfile, SpeedMeasureResult,
+    normalize_routing_mode, AiCheckReport, CoreKind, FullSnapshot, LiveStats, NetworkDoctorReport,
+    ServerGroup, ServerProfile, SpeedMeasureResult,
 };
 use crate::SharedEngine;
 use chrono::Utc;
@@ -108,23 +114,42 @@ pub async fn app_connect_fastest(
         ),
     );
 
-    let (winner_id, winner_ms) =
+    let outcome =
         race_top_candidates(&singbox_bin, &engine.paths, &candidates, Arc::clone(&engine.logs))
             .await?;
 
     {
         let mut p = engine.persisted.lock().await;
-        if let Some(node) = p.profiles.iter_mut().find(|n| n.id == winner_id) {
-            node.latency = Some(winner_ms);
+        for (pid, (ms, bps)) in &outcome.measured {
+            if let Some(node) = p.profiles.iter_mut().find(|n| n.id == *pid) {
+                node.latency = Some(*ms);
+                if *bps > 0 {
+                    node.download_bps = *bps;
+                }
+            }
+        }
+        if let Some(node) = p.profiles.iter_mut().find(|n| n.id == outcome.winner_id) {
+            node.latency = Some(outcome.winner_ms);
+            if outcome.winner_bps > 0 {
+                node.download_bps = outcome.winner_bps;
+            }
         }
     }
 
+    let speed_note = if outcome.winner_bps > 0 {
+        format!(", {:.1} Mbps", outcome.winner_bps as f64 / 1_000_000.0)
+    } else {
+        String::new()
+    };
     push_log(
         &engine.logs,
-        format!("Connection Racing winner: profile #{winner_id} ({winner_ms} ms)"),
+        format!(
+            "Connection Racing winner: profile #{} ({} ms{})",
+            outcome.winner_id, outcome.winner_ms, speed_note
+        ),
     );
 
-    engine.connect_inner(winner_id).await?;
+    engine.connect_inner(outcome.winner_id).await?;
     let snap = engine.build_snapshot(None).await;
     let _ = app.emit("app:state-changed", &snap);
     Ok(snap)
@@ -156,12 +181,15 @@ pub async fn app_set_mode(
     if normalized == "tun" && !engine.paths.has_wintun() {
         return Err("TUN Mode requires wintun.dll in runtime/core/. Run setup.ps1.".into());
     }
-    if normalized == "tun" && !is_process_elevated() {
+    let (_, helper_running) = query_helper_status();
+    if normalized == "tun" && !is_process_elevated() && !helper_running {
         return Err(
-            "TUN_REQUIRES_ADMIN: Administrator privileges are required for TUN Mode. Click 'Restart as Administrator' to elevate Sutemi."
+            "TUN_REQUIRES_ADMIN: Administrator privileges or SutemiHelper service are required for TUN Mode. Install Helper Service in Settings or click 'Restart as Administrator'."
                 .into(),
         );
     }
+
+    let _op = engine.connect_op_lock.lock().await;
 
     {
         let mut p = engine.persisted.lock().await;
@@ -179,7 +207,7 @@ pub async fn app_set_mode(
     };
 
     if let Some(id) = running_id {
-        engine.connect_inner(id).await?;
+        engine.connect_locked(id).await?;
     }
 
     let snap = engine.build_snapshot(None).await;
@@ -221,6 +249,8 @@ pub async fn app_set_core(
         ));
     }
 
+    let _op = engine.connect_op_lock.lock().await;
+
     {
         let mut p = engine.persisted.lock().await;
         p.preferences.core_kind = kind;
@@ -238,7 +268,7 @@ pub async fn app_set_core(
     };
 
     if let Some(id) = running_id {
-        engine.connect_inner(id).await?;
+        engine.connect_locked(id).await?;
     }
 
     let snap = engine.build_snapshot(None).await;
@@ -255,6 +285,8 @@ pub async fn app_update_leak_guard(
     strict_tls: Option<bool>,
     smart_filter: Option<bool>,
 ) -> Result<FullSnapshot, String> {
+    let _op = engine.connect_op_lock.lock().await;
+
     {
         let mut p = engine.persisted.lock().await;
         if let Some(v6) = block_ipv6 {
@@ -282,7 +314,7 @@ pub async fn app_update_leak_guard(
     };
 
     if let Some(id) = running_id {
-        engine.connect_inner(id).await?;
+        engine.connect_locked(id).await?;
     }
 
     let snap = engine.build_snapshot(None).await;
@@ -373,16 +405,13 @@ pub async fn app_import(
 
     {
         let mut p = engine.persisted.lock().await;
-        let existing_keys: HashSet<String> = p
-            .profiles
-            .iter()
-            .map(|n| format!("{}|{}:{}", n.protocol, n.address, n.port))
-            .collect();
+        let mut existing_keys: HashSet<String> =
+            p.profiles.iter().map(profile_dedup_key).collect();
 
         let mut added = 0i64;
         for mut prof in result.profiles {
-            let key = format!("{}|{}:{}", prof.protocol, prof.address, prof.port);
-            if existing_keys.contains(&key) {
+            let key = profile_dedup_key(&prof);
+            if !existing_keys.insert(key) {
                 continue;
             }
             prof.id = p.next_profile_id;
@@ -962,6 +991,8 @@ pub async fn app_delete_profiles(
         return Ok(engine.build_snapshot(None).await);
     }
 
+    let _op = engine.connect_op_lock.lock().await;
+
     let need_disconnect = {
         let rt = engine.runtime.lock().await;
         rt.status
@@ -970,7 +1001,7 @@ pub async fn app_delete_profiles(
             .unwrap_or(false)
     };
     if need_disconnect {
-        engine.disconnect_inner().await?;
+        engine.disconnect_locked().await?;
     }
 
     {
@@ -1000,6 +1031,8 @@ pub async fn app_delete_group(
         return Err("Cannot delete the default Personal group".into());
     }
 
+    let _op = engine.connect_op_lock.lock().await;
+
     let need_disconnect = {
         let p = engine.persisted.lock().await;
         let rt = engine.runtime.lock().await;
@@ -1010,7 +1043,7 @@ pub async fn app_delete_group(
             .unwrap_or(false)
     };
     if need_disconnect {
-        engine.disconnect_inner().await?;
+        engine.disconnect_locked().await?;
     }
 
     {
@@ -1045,6 +1078,8 @@ pub async fn app_restart_engine(
     app: AppHandle,
     engine: State<'_, Arc<SharedEngine>>,
 ) -> Result<FullSnapshot, String> {
+    let _op = engine.connect_op_lock.lock().await;
+
     let prev_running = {
         let rt = engine.runtime.lock().await;
         if rt.status.state == "running" {
@@ -1054,11 +1089,11 @@ pub async fn app_restart_engine(
         }
     };
 
-    engine.disconnect_inner().await?;
+    engine.disconnect_locked().await?;
     engine.probe_core_environment().await;
 
     if let Some(id) = prev_running {
-        engine.connect_inner(id).await?;
+        engine.connect_locked(id).await?;
     }
 
     let snap = engine.build_snapshot(None).await;
@@ -1089,7 +1124,11 @@ pub async fn app_apply_doctor_profile(
     engine: State<'_, Arc<SharedEngine>>,
     strict_tls: Option<bool>,
     fix_proxy: Option<bool>,
+    dpi_fragment: Option<bool>,
+    tun_mtu: Option<u16>,
 ) -> Result<FullSnapshot, String> {
+    let _op = engine.connect_op_lock.lock().await;
+
     let connected = {
         let rt = engine.runtime.lock().await;
         rt.status.state == "running"
@@ -1111,6 +1150,12 @@ pub async fn app_apply_doctor_profile(
         if let Some(st) = strict_tls {
             p.preferences.strict_tls_default = st;
         }
+        if let Some(frag) = dpi_fragment {
+            p.preferences.leak_guard.dpi_bypass_fragment = frag;
+        }
+        if let Some(mtu) = tun_mtu {
+            p.preferences.tun_mtu = Some(mtu.clamp(1280, 9000));
+        }
     }
     engine.persist_now().await;
 
@@ -1123,10 +1168,287 @@ pub async fn app_apply_doctor_profile(
         }
     };
     if let Some(id) = running_id {
-        engine.connect_inner(id).await?;
+        engine.connect_locked(id).await?;
     }
 
     let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn app_optimize_cdn_ips(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+) -> Result<CdnOptimizeReport, String> {
+    push_log(
+        &engine.logs,
+        "Accelerate CDN: benchmarking Cloudflare & Fastly Anycast IPv4 ranges...",
+    );
+
+    let benchmarks = benchmark_anycast_ips(56).await;
+    let tested_ips = 56usize;
+    let healthy_ips = benchmarks.len();
+    if benchmarks.is_empty() {
+        return Err("No healthy CDN Anycast IPs responded during probe".into());
+    }
+
+    let best_slice: Vec<_> = benchmarks.iter().take(5).cloned().collect();
+    let updated_profiles = {
+        let mut p = engine.persisted.lock().await;
+        apply_optimized_cdn_ips(&mut p.profiles, &best_slice)
+    };
+
+    engine.persist_now().await;
+
+    push_log(
+        &engine.logs,
+        format!(
+            "Accelerate CDN complete: {healthy_ips}/{tested_ips} clean IPs, best {} ({} ms, {:.1} Mbps), updated {updated_profiles} CDN profiles",
+            best_slice[0].ip, best_slice[0].rtt_ms, best_slice[0].mbps
+        ),
+    );
+
+    let running_id = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state == "running" {
+            rt.status.running_id
+        } else {
+            None
+        }
+    };
+    if updated_profiles > 0 {
+        if let Some(id) = running_id {
+            let _op = engine.connect_op_lock.lock().await;
+            let _ = engine.connect_locked(id).await;
+        }
+    }
+
+    let summary = format!(
+        "CDN accelerated: {} ({} ms) applied to {} node(s)",
+        best_slice[0].ip, best_slice[0].rtt_ms, updated_profiles
+    );
+    let snap = engine.build_snapshot(Some(summary)).await;
+    let _ = app.emit("app:state-changed", &snap);
+
+    Ok(CdnOptimizeReport {
+        tested_ips,
+        healthy_ips,
+        updated_profiles,
+        best_ips: best_slice,
+    })
+}
+
+#[tauri::command]
+pub async fn app_rollback_cdn(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+) -> Result<FullSnapshot, String> {
+    let restored = {
+        let mut p = engine.persisted.lock().await;
+        rollback_cdn_ips(&mut p.profiles)
+    };
+    engine.persist_now().await;
+
+    push_log(
+        &engine.logs,
+        format!("CDN IP rollback restored original addresses on {restored} profile(s)"),
+    );
+
+    let running_id = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state == "running" {
+            rt.status.running_id
+        } else {
+            None
+        }
+    };
+    if restored > 0 {
+        if let Some(id) = running_id {
+            let _op = engine.connect_op_lock.lock().await;
+            engine.connect_locked(id).await?;
+        }
+    }
+
+    let summary = format!("Restored original server addresses on {restored} CDN node(s)");
+    let snap = engine.build_snapshot(Some(summary)).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn app_set_routing_mode(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    routing_mode: String,
+) -> Result<FullSnapshot, String> {
+    let normalized = normalize_routing_mode(&routing_mode);
+    let _op = engine.connect_op_lock.lock().await;
+
+    {
+        let mut p = engine.persisted.lock().await;
+        p.preferences.routing_mode = normalized.clone();
+    }
+    engine.persist_now().await;
+    push_log(&engine.logs, format!("Routing mode set to {normalized}"));
+
+    let running_id = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state == "running" {
+            rt.status.running_id
+        } else {
+            None
+        }
+    };
+    if let Some(id) = running_id {
+        engine.connect_locked(id).await?;
+    }
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn app_update_preferences(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    routing_mode: Option<String>,
+    multiplex_enabled: Option<bool>,
+    relay_bridge_profile_id: Option<i64>,
+    clear_relay_bridge: Option<bool>,
+    dpi_bypass_fragment: Option<bool>,
+    kill_switch_strict: Option<bool>,
+    tun_mtu: Option<u16>,
+) -> Result<FullSnapshot, String> {
+    let _op = engine.connect_op_lock.lock().await;
+
+    let ks_enabled = {
+        let mut p = engine.persisted.lock().await;
+        if let Some(rm) = routing_mode {
+            p.preferences.routing_mode = normalize_routing_mode(&rm);
+        }
+        if let Some(mux) = multiplex_enabled {
+            p.preferences.multiplex_enabled = mux;
+        }
+        if clear_relay_bridge == Some(true) {
+            p.preferences.relay_bridge_profile_id = None;
+        } else if let Some(bid) = relay_bridge_profile_id {
+            if bid <= 0 {
+                p.preferences.relay_bridge_profile_id = None;
+            } else if p.profiles.iter().any(|n| n.id == bid) {
+                p.preferences.relay_bridge_profile_id = Some(bid);
+            }
+        }
+        if let Some(frag) = dpi_bypass_fragment {
+            p.preferences.leak_guard.dpi_bypass_fragment = frag;
+        }
+        if let Some(ks) = kill_switch_strict {
+            p.preferences.leak_guard.kill_switch_strict = ks;
+        }
+        if let Some(mtu) = tun_mtu {
+            p.preferences.tun_mtu = Some(mtu.clamp(1280, 9000));
+        }
+        p.preferences.leak_guard.kill_switch_strict
+    };
+    engine.persist_now().await;
+
+    let running_id = {
+        let rt = engine.runtime.lock().await;
+        if rt.status.state == "running" {
+            rt.status.running_id
+        } else {
+            None
+        }
+    };
+
+    if let Some(id) = running_id {
+        engine.connect_locked(id).await?;
+    } else if !ks_enabled {
+        let _ = engine.apply_wfp_killswitch(false).await;
+    }
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn app_toggle_kill_switch(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+    enabled: bool,
+) -> Result<FullSnapshot, String> {
+    let (_, helper_running) = query_helper_status();
+    if enabled && !is_process_elevated() && !helper_running {
+        return Err(
+            "WFP Kill Switch requires SutemiHelper service or Administrator privileges.".into(),
+        );
+    }
+
+    let connected = {
+        let rt = engine.runtime.lock().await;
+        rt.status.state == "running"
+    };
+
+    if enabled && connected {
+        engine.apply_wfp_killswitch(true).await?;
+    } else if !enabled {
+        let _ = engine.apply_wfp_killswitch(false).await;
+    }
+
+    {
+        let mut p = engine.persisted.lock().await;
+        p.preferences.leak_guard.kill_switch_strict = enabled;
+    }
+    engine.persist_now().await;
+
+    push_log(
+        &engine.logs,
+        format!(
+            "WFP Kill Switch {}",
+            if enabled { "enabled" } else { "disabled" }
+        ),
+    );
+
+    let snap = engine.build_snapshot(None).await;
+    let _ = app.emit("app:state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn app_install_helper_service(
+    app: AppHandle,
+    engine: State<'_, Arc<SharedEngine>>,
+) -> Result<FullSnapshot, String> {
+    install_helper_service_with_uac()?;
+
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if query_helper_status().1 {
+            break;
+        }
+    }
+
+    engine.probe_core_environment().await;
+    let (installed, running) = query_helper_status();
+    push_log(
+        &engine.logs,
+        format!(
+            "SutemiHelper service status after install: installed={installed}, running={running}"
+        ),
+    );
+
+    let summary = if running {
+        Some("SutemiHelper Windows Service installed and running — TUN & WFP ready without UAC".into())
+    } else if installed {
+        Some("SutemiHelper Windows Service registered (starting up)".into())
+    } else {
+        None
+    };
+
+    let snap = engine.build_snapshot(summary).await;
     let _ = app.emit("app:state-changed", &snap);
     Ok(snap)
 }

@@ -256,6 +256,124 @@ async fn check_tls_sni_dpi() -> (DoctorCheckItem, bool) {
     }
 }
 
+#[cfg(windows)]
+fn icmp_df_probe_ipv4(payload_len: usize) -> bool {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, IP_OPTION_INFORMATION,
+    };
+
+    unsafe {
+        let handle = IcmpCreateFile();
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return false;
+        }
+        let dest_addr = u32::from_ne_bytes([1, 1, 1, 1]);
+        let req_data = vec![b'S'; payload_len];
+        let mut opts: IP_OPTION_INFORMATION = std::mem::zeroed();
+        opts.Ttl = 64;
+        opts.Flags = 0x02; // IP_FLAG_DF (Don't Fragment)
+        let mut reply_buf = vec![0u8; payload_len + 256];
+        let replies = IcmpSendEcho(
+            handle,
+            dest_addr,
+            req_data.as_ptr() as *const c_void,
+            req_data.len() as u16,
+            &opts,
+            reply_buf.as_mut_ptr() as *mut c_void,
+            reply_buf.len() as u32,
+            900,
+        );
+        IcmpCloseHandle(handle);
+        replies > 0
+    }
+}
+
+async fn check_path_mtu() -> (DoctorCheckItem, Option<u16>) {
+    #[cfg(windows)]
+    {
+        let started = Instant::now();
+        let probe = tokio::task::spawn_blocking(|| {
+            if icmp_df_probe_ipv4(1472) {
+                Some(1500u16)
+            } else if icmp_df_probe_ipv4(1452) {
+                Some(1480u16)
+            } else if icmp_df_probe_ipv4(1392) {
+                Some(1420u16)
+            } else {
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        let ms = started.elapsed().as_millis().max(1) as u64;
+
+        match probe {
+            Some(1500) => (
+                DoctorCheckItem {
+                    id: "pmtu".into(),
+                    title: "Path MTU Discovery (DF)".into(),
+                    status: "ok".into(),
+                    summary: "Path MTU 1500 verified (Optimal)".into(),
+                    detail: "1472-byte ICMP DF probe to 1.1.1.1 passed cleanly. High-throughput TUN MTU 9000 supported.".into(),
+                    latency_ms: Some(ms),
+                },
+                Some(9000),
+            ),
+            Some(1480) => (
+                DoctorCheckItem {
+                    id: "pmtu".into(),
+                    title: "Path MTU Discovery (DF)".into(),
+                    status: "warn".into(),
+                    summary: "PPPoE Link detected (Path MTU 1480)".into(),
+                    detail: "1472-byte DF dropped, 1452 passed. Recommending TUN MTU 1420 to eliminate PPPoE fragmentation.".into(),
+                    latency_ms: Some(ms),
+                },
+                Some(1420),
+            ),
+            Some(1420) => (
+                DoctorCheckItem {
+                    id: "pmtu".into(),
+                    title: "Path MTU Discovery (DF)".into(),
+                    status: "warn".into(),
+                    summary: "Restricted LTE/VPN Path MTU 1420 detected".into(),
+                    detail: "Recommending TUN MTU 1360 to avoid silent DF blackhole stalls on video & large TLS packets.".into(),
+                    latency_ms: Some(ms),
+                },
+                Some(1360),
+            ),
+            _ => (
+                DoctorCheckItem {
+                    id: "pmtu".into(),
+                    title: "Path MTU Discovery (DF)".into(),
+                    status: "warn".into(),
+                    summary: "ICMP DF probe filtered or MTU < 1420".into(),
+                    detail: "Recommending conservative TUN MTU 1380 for stability across restrictive uplinks.".into(),
+                    latency_ms: Some(ms),
+                },
+                Some(1380),
+            ),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        (
+            DoctorCheckItem {
+                id: "pmtu".into(),
+                title: "Path MTU Discovery (DF)".into(),
+                status: "ok".into(),
+                summary: "Standard Ethernet Path MTU assumed".into(),
+                detail: "ICMP Don't-Fragment probing runs natively via Win32 IP Helper on Windows.".into(),
+                latency_ms: None,
+            },
+            Some(9000),
+        )
+    }
+}
+
 fn check_windows_proxy_and_core(
     paths: &SutemiPaths,
     sutemi_connected: bool,
@@ -317,11 +435,15 @@ pub async fn run_network_doctor(
     paths: &SutemiPaths,
     sutemi_connected: bool,
 ) -> NetworkDoctorReport {
-    let ((dns_item, dns_issue), (udp_item, udp_blocked), (dpi_item, dpi_active)) =
-        tokio::join!(check_dns_vs_doh(), check_udp_quic(), check_tls_sni_dpi());
+    let ((dns_item, dns_issue), (udp_item, udp_blocked), (dpi_item, dpi_active), (pmtu_item, rec_mtu)) = tokio::join!(
+        check_dns_vs_doh(),
+        check_udp_quic(),
+        check_tls_sni_dpi(),
+        check_path_mtu()
+    );
     let (proxy_item, stuck_proxy) = check_windows_proxy_and_core(paths, sutemi_connected);
 
-    let checks = vec![dns_item, udp_item, dpi_item, proxy_item];
+    let checks = vec![dns_item, udp_item, dpi_item, pmtu_item, proxy_item];
     let has_bad = checks.iter().any(|c| c.status == "bad");
     let has_warn = checks.iter().any(|c| c.status == "warn");
 
@@ -349,10 +471,17 @@ pub async fn run_network_doctor(
     if stuck_proxy {
         actions.push("Repair stuck Windows loopback System Proxy immediately".into());
     }
-    if dpi_active || udp_blocked {
-        actions.push("Enable Strict TLS verification and prefer VLESS-Reality servers".into());
+    if dpi_active {
+        actions.push("Enable Xray TLS Fragmentation & prefer VLESS-Reality servers".into());
+    } else if udp_blocked {
+        actions.push("Enable Strict TLS verification and prefer VLESS-Reality over TCP:443".into());
     } else {
         actions.push("Standard single-tunnel routing ready (all traffic encrypted, LAN direct)".into());
+    }
+    if let Some(mtu) = rec_mtu {
+        if mtu < 9000 {
+            actions.push(format!("Clamp TUN MTU to {mtu} to avoid uplink fragmentation"));
+        }
     }
     actions.push("Enforce Leak Guard (DoH inside tunnel + IPv6 leak block + Ad/Tracker filter)".into());
 
@@ -365,6 +494,8 @@ pub async fn run_network_doctor(
         recommended_core: CoreKind::SingBox,
         recommended_actions: actions,
         stuck_proxy_detected: stuck_proxy,
+        recommended_dpi_fragment: dpi_active,
+        recommended_tun_mtu: rec_mtu,
         checks,
     }
 }

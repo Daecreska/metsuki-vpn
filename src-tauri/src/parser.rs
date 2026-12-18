@@ -40,6 +40,9 @@ pub struct ParsedNode {
     pub insecure: bool,
     pub dedup_key: String,
     pub country: String,
+    pub up_mbps: Option<u32>,
+    pub down_mbps: Option<u32>,
+    pub requires_xray: bool,
 }
 
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
@@ -206,7 +209,40 @@ fn clean_name_and_country(raw: Option<&str>, proto: &str, host: &str) -> (String
         .replace(['\r', '\n', '\t'], " ");
     let country = detect_country_from_label(&decoded, host);
 
-    let without_spam = SPAM_STRIP_RE.replace_all(&decoded, " ");
+    let mut strip_target = decoded.as_str().trim();
+    let sb = strip_target.as_bytes();
+    if sb.len() >= 4
+        && sb[0] == b'['
+        && sb[3] == b']'
+        && sb[1].is_ascii_alphabetic()
+        && sb[2].is_ascii_alphabetic()
+    {
+        strip_target = strip_target[4..].trim_start();
+    }
+    for prefix in [
+        "VLESS-REALITY",
+        "VLESS",
+        "VMESS",
+        "TROJAN",
+        "HY2",
+        "TUIC",
+        "SS",
+        proto,
+    ] {
+        if strip_target.len() > prefix.len()
+            && strip_target[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let rest = strip_target[prefix.len()..].trim_start();
+            if rest.starts_with('·') || rest.starts_with('-') || rest.starts_with('|') {
+                let mut chars = rest.chars();
+                chars.next();
+                strip_target = chars.as_str().trim_start();
+                break;
+            }
+        }
+    }
+
+    let without_spam = SPAM_STRIP_RE.replace_all(strip_target, " ");
     let filtered: String = without_spam
         .chars()
         .map(|c| if is_meaningful_label_char(c) { c } else { ' ' })
@@ -221,7 +257,10 @@ fn clean_name_and_country(raw: Option<&str>, proto: &str, host: &str) -> (String
         let lower = useful.to_ascii_lowercase();
         let cc_low = country.to_ascii_lowercase();
         if lower.starts_with(&format!("{cc_low} ")) || lower.starts_with(&format!("{cc_low}-")) {
-            useful = useful[2..].trim_start_matches([' ', '-', ':', '·', '|']).trim().to_string();
+            useful = useful[2..]
+                .trim_start_matches([' ', '-', ':', '·', '|'])
+                .trim()
+                .to_string();
         }
     }
 
@@ -282,14 +321,50 @@ pub fn is_valid_uuid(raw: &str) -> bool {
     false
 }
 
-fn build_transport(
+fn parse_mbps_param(raw: &str) -> Option<u32> {
+    let cleaned = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace("mbps", "")
+        .replace("mb/s", "")
+        .replace('m', "")
+        .trim()
+        .to_string();
+    cleaned.parse::<u32>().ok().filter(|&v| v > 0)
+}
+
+fn parse_hy2_server_ports(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';']) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-').or_else(|| p.split_once(':')) {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                if start > 0 && end >= start {
+                    out.push(format!("{start}:{end}"));
+                }
+            }
+        } else if let Ok(single) = p.parse::<u16>() {
+            if single > 0 {
+                out.push(format!("{single}:{single}"));
+            }
+        }
+    }
+    out
+}
+
+fn build_transport_ext(
     net_type: &str,
     path: &str,
     host: &str,
     service_name: &str,
-) -> Result<Option<Value>, ()> {
+    xhttp_mode: &str,
+    xhttp_extra: Option<Value>,
+) -> Result<(Option<Value>, bool), ()> {
     match net_type.trim().to_ascii_lowercase().as_str() {
-        "" | "tcp" | "raw" | "none" => Ok(None),
+        "" | "tcp" | "raw" | "none" => Ok((None, false)),
         "ws" | "websocket" => {
             let mut obj = Map::new();
             obj.insert("type".into(), json!("ws"));
@@ -299,7 +374,7 @@ fn build_transport(
             if !host.is_empty() {
                 obj.insert("headers".into(), json!({ "Host": host }));
             }
-            Ok(Some(Value::Object(obj)))
+            Ok((Some(Value::Object(obj)), false))
         }
         "grpc" => {
             let mut obj = Map::new();
@@ -309,7 +384,7 @@ fn build_transport(
             } else if !path.is_empty() {
                 obj.insert("service_name".into(), json!(path.trim_start_matches('/')));
             }
-            Ok(Some(Value::Object(obj)))
+            Ok((Some(Value::Object(obj)), false))
         }
         "httpupgrade" => {
             let mut obj = Map::new();
@@ -320,7 +395,7 @@ fn build_transport(
             if !host.is_empty() {
                 obj.insert("host".into(), json!(host));
             }
-            Ok(Some(Value::Object(obj)))
+            Ok((Some(Value::Object(obj)), false))
         }
         "h2" | "http" => {
             let mut obj = Map::new();
@@ -331,11 +406,43 @@ fn build_transport(
             if !host.is_empty() {
                 obj.insert("host".into(), json!([host]));
             }
-            Ok(Some(Value::Object(obj)))
+            Ok((Some(Value::Object(obj)), false))
         }
-        // XHTTP / SplitHTTP / KCP / QUIC-transport are not valid sing-box transport types; reject cleanly
+        "xhttp" | "splithttp" => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("xhttp"));
+            let mode_norm = match xhttp_mode.trim().to_ascii_lowercase().as_str() {
+                "stream-one" | "stream-up" | "packet-up" | "auto" => {
+                    xhttp_mode.trim().to_ascii_lowercase()
+                }
+                _ => "auto".to_string(),
+            };
+            obj.insert("mode".into(), json!(mode_norm));
+            if !path.is_empty() {
+                obj.insert("path".into(), json!(path));
+            }
+            if !host.is_empty() {
+                obj.insert("host".into(), json!(host));
+            }
+            if let Some(extra) = xhttp_extra {
+                if extra.is_object() {
+                    obj.insert("extra".into(), extra);
+                }
+            }
+            Ok((Some(Value::Object(obj)), true))
+        }
+        // KCP / QUIC-transport / unknown transports remain rejected cleanly
         _ => Err(()),
     }
+}
+
+fn build_transport(
+    net_type: &str,
+    path: &str,
+    host: &str,
+    service_name: &str,
+) -> Result<(Option<Value>, bool), ()> {
+    build_transport_ext(net_type, path, host, service_name, "", None)
 }
 
 fn parse_vless(uri: &str) -> Option<ParsedNode> {
@@ -390,21 +497,27 @@ fn parse_vless(uri: &str) -> Option<ParsedNode> {
     let mut path = q.get("path").map(|s| percent_decode(s)).unwrap_or_default();
     let mut ws_host = q.get("host").map(|s| percent_decode(s)).unwrap_or_default();
     let svc_name = q.get("servicename").map(|s| percent_decode(s)).unwrap_or_default();
-    if (path.is_empty() || ws_host.is_empty()) && q.contains_key("extra") {
-        if let Some(extra_raw) = q.get("extra") {
-            let extra_dec = percent_decode(extra_raw);
-            if let Ok(extra_json) = serde_json::from_str::<Value>(&extra_dec) {
-                if path.is_empty() {
-                    if let Some(p) = extra_json.get("path").and_then(|v| v.as_str()) {
-                        path = p.to_string();
-                    }
-                }
-                if ws_host.is_empty() {
-                    if let Some(h) = extra_json.get("host").and_then(|v| v.as_str()) {
-                        ws_host = h.to_string();
-                    }
+    let mut xhttp_mode = q.get("mode").map(|s| percent_decode(s)).unwrap_or_default();
+    let mut xhttp_extra: Option<Value> = None;
+    if let Some(extra_raw) = q.get("extra") {
+        let extra_dec = percent_decode(extra_raw);
+        if let Ok(extra_json) = serde_json::from_str::<Value>(&extra_dec) {
+            if path.is_empty() {
+                if let Some(p) = extra_json.get("path").and_then(|v| v.as_str()) {
+                    path = p.to_string();
                 }
             }
+            if ws_host.is_empty() {
+                if let Some(h) = extra_json.get("host").and_then(|v| v.as_str()) {
+                    ws_host = h.to_string();
+                }
+            }
+            if xhttp_mode.is_empty() {
+                if let Some(m) = extra_json.get("mode").and_then(|v| v.as_str()) {
+                    xhttp_mode = m.to_string();
+                }
+            }
+            xhttp_extra = Some(extra_json);
         }
     }
 
@@ -412,7 +525,8 @@ fn parse_vless(uri: &str) -> Option<ParsedNode> {
         return None;
     }
 
-    let transport = build_transport(&net_type, &path, &ws_host, &svc_name).ok()?;
+    let (transport, requires_xray) =
+        build_transport_ext(&net_type, &path, &ws_host, &svc_name, &xhttp_mode, xhttp_extra).ok()?;
 
     let mut out = Map::new();
     out.insert("type".into(), json!("vless"));
@@ -478,6 +592,9 @@ fn parse_vless(uri: &str) -> Option<ParsedNode> {
         insecure,
         dedup_key: format!("vless|{host}|{port}|{uuid}|{security}|{net_type}"),
         country,
+        up_mbps: None,
+        down_mbps: None,
+        requires_xray,
     })
 }
 
@@ -564,7 +681,8 @@ fn parse_vmess(uri: &str) -> Option<ParsedNode> {
                 out.insert("tls".into(), Value::Object(tls));
             }
 
-            if let Some(tr) = build_transport(&net_type, &path, &ws_host, "").ok()? {
+            let (tr_opt, requires_xray) = build_transport(&net_type, &path, &ws_host, "").ok()?;
+            if let Some(tr) = tr_opt {
                 out.insert("transport".into(), tr);
             }
 
@@ -581,6 +699,9 @@ fn parse_vmess(uri: &str) -> Option<ParsedNode> {
                 insecure: false,
                 dedup_key: format!("vmess|{host}|{port}|{uuid}|{net_type}"),
                 country,
+                up_mbps: None,
+                down_mbps: None,
+                requires_xray,
             });
         }
     }
@@ -617,7 +738,8 @@ fn parse_vmess(uri: &str) -> Option<ParsedNode> {
             }),
         );
     }
-    if let Some(tr) = build_transport(&net_type, &path, &ws_host, "").ok()? {
+    let (tr_opt, requires_xray) = build_transport(&net_type, &path, &ws_host, "").ok()?;
+    if let Some(tr) = tr_opt {
         out.insert("transport".into(), tr);
     }
     let (name, country) = clean_name_and_country(url.fragment(), "VMESS", &host);
@@ -632,6 +754,9 @@ fn parse_vmess(uri: &str) -> Option<ParsedNode> {
         insecure: false,
         dedup_key: format!("vmess|{host}|{port}|{uuid}|{net_type}"),
         country,
+        up_mbps: None,
+        down_mbps: None,
+        requires_xray,
     })
 }
 
@@ -679,7 +804,14 @@ fn parse_trojan(uri: &str) -> Option<ParsedNode> {
     out.insert("password".into(), json!(password));
     out.insert("tls".into(), Value::Object(tls));
 
-    if let Some(tr) = build_transport(&net_type, &path, &ws_host, &svc_name).ok()? {
+    let xhttp_mode = q.get("mode").map(|s| percent_decode(s)).unwrap_or_default();
+    let xhttp_extra = q.get("extra").and_then(|raw| {
+        let dec = percent_decode(raw);
+        serde_json::from_str::<Value>(&dec).ok()
+    });
+    let (tr_opt, requires_xray) =
+        build_transport_ext(&net_type, &path, &ws_host, &svc_name, &xhttp_mode, xhttp_extra).ok()?;
+    if let Some(tr) = tr_opt {
         out.insert("transport".into(), tr);
     }
 
@@ -696,6 +828,9 @@ fn parse_trojan(uri: &str) -> Option<ParsedNode> {
         insecure,
         dedup_key: format!("trojan|{host}|{port}|{password}|{net_type}"),
         country,
+        up_mbps: None,
+        down_mbps: None,
+        requires_xray,
     })
 }
 
@@ -720,7 +855,23 @@ fn parse_shadowsocks(uri: &str) -> Option<ParsedNode> {
         Some((a, b)) => (a, Some(b)),
         None => (rest, None),
     };
-    let main_no_query = main_part.split('?').next().unwrap_or(main_part);
+    let (main_no_query, query_opt) = match main_part.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (main_part, None),
+    };
+
+    if let Some(qs) = query_opt {
+        for pair in qs.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("plugin") {
+                    let plugin_val = percent_decode(v);
+                    if !plugin_val.is_empty() && !plugin_val.eq_ignore_ascii_case("none") {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
 
     let (method, password, host, port) = if let Some((user_info, host_port)) = main_no_query.rsplit_once('@') {
         let decoded_auth = if user_info.contains(':') {
@@ -776,6 +927,9 @@ fn parse_shadowsocks(uri: &str) -> Option<ParsedNode> {
         insecure: false,
         dedup_key: format!("ss|{host}|{port}|{method}|{password}"),
         country,
+        up_mbps: None,
+        down_mbps: None,
+        requires_xray: false,
     })
 }
 
@@ -811,6 +965,23 @@ fn parse_hysteria2(uri: &str) -> Option<ParsedNode> {
     );
     let obfs = q.get("obfs").cloned().unwrap_or_default();
     let obfs_pass = q.get("obfs-password").cloned().unwrap_or_default();
+    let up_mbps = q
+        .get("upmbps")
+        .or_else(|| q.get("up"))
+        .and_then(|s| parse_mbps_param(s));
+    let down_mbps = q
+        .get("downmbps")
+        .or_else(|| q.get("down"))
+        .and_then(|s| parse_mbps_param(s));
+    let server_ports = q
+        .get("mport")
+        .map(|s| parse_hy2_server_ports(&percent_decode(s)))
+        .unwrap_or_default();
+    let hop_interval = q
+        .get("hop_interval")
+        .or_else(|| q.get("hopinterval"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let mut tls = Map::new();
     tls.insert("enabled".into(), json!(true));
@@ -823,6 +994,23 @@ fn parse_hysteria2(uri: &str) -> Option<ParsedNode> {
     out.insert("type".into(), json!("hysteria2"));
     out.insert("server".into(), json!(host));
     out.insert("server_port".into(), json!(port));
+    if !server_ports.is_empty() {
+        out.insert("server_ports".into(), json!(server_ports));
+        if let Some(hi) = hop_interval {
+            let formatted = if hi.chars().all(|c| c.is_ascii_digit()) {
+                format!("{hi}s")
+            } else {
+                hi
+            };
+            out.insert("hop_interval".into(), json!(formatted));
+        }
+    }
+    if let Some(up) = up_mbps {
+        out.insert("up_mbps".into(), json!(up));
+    }
+    if let Some(down) = down_mbps {
+        out.insert("down_mbps".into(), json!(down));
+    }
     out.insert("password".into(), json!(password));
     out.insert("tls".into(), Value::Object(tls));
     if obfs.eq_ignore_ascii_case("salamander") && !obfs_pass.is_empty() {
@@ -845,6 +1033,9 @@ fn parse_hysteria2(uri: &str) -> Option<ParsedNode> {
         insecure,
         dedup_key: format!("hy2|{host}|{port}|{password}"),
         country,
+        up_mbps,
+        down_mbps,
+        requires_xray: false,
     })
 }
 
@@ -915,6 +1106,9 @@ fn parse_tuic(uri: &str) -> Option<ParsedNode> {
         insecure,
         dedup_key: format!("tuic|{host}|{port}|{uuid}"),
         country,
+        up_mbps: None,
+        down_mbps: None,
+        requires_xray: false,
     })
 }
 
@@ -982,11 +1176,34 @@ fn parse_singbox_json_outbounds(text: &str) -> Vec<ParsedNode> {
                 }
             }
         }
-        if let Some(tr_type) = obj.get("transport").and_then(|t| t.get("type")).and_then(|v| v.as_str()) {
-            if !matches!(tr_type.to_ascii_lowercase().as_str(), "ws" | "grpc" | "httpupgrade" | "http") {
-                continue;
+        let mut requires_xray = false;
+        let mut cleaned = obj.clone();
+        if let Some(tr) = cleaned.get_mut("transport").and_then(|v| v.as_object_mut()) {
+            if let Some(tr_type) = tr.get("type").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase()) {
+                if !matches!(
+                    tr_type.as_str(),
+                    "ws" | "grpc" | "httpupgrade" | "http" | "xhttp" | "splithttp"
+                ) {
+                    continue;
+                }
+                if tr_type == "splithttp" {
+                    tr.insert("type".into(), json!("xhttp"));
+                }
+                if tr_type == "xhttp" || tr_type == "splithttp" {
+                    requires_xray = true;
+                }
             }
         }
+        let up_mbps = obj
+            .get("up_mbps")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .filter(|&n| n > 0);
+        let down_mbps = obj
+            .get("down_mbps")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .filter(|&n| n > 0);
         let tag = obj.get("tag").and_then(|t| t.as_str());
         let (name, country) = clean_name_and_country(tag, proto, server);
         let sni = obj
@@ -1000,7 +1217,6 @@ fn parse_singbox_json_outbounds(text: &str) -> Vec<ParsedNode> {
             .and_then(|t| t.get("insecure"))
             .and_then(|b| b.as_bool())
             .unwrap_or(false);
-        let mut cleaned = obj.clone();
         cleaned.remove("tag");
         nodes.push(ParsedNode {
             name,
@@ -1013,6 +1229,9 @@ fn parse_singbox_json_outbounds(text: &str) -> Vec<ParsedNode> {
             insecure,
             dedup_key: format!("{kind}|{server}|{port}|{}", tag.unwrap_or("")),
             country,
+            up_mbps,
+            down_mbps,
+            requires_xray,
         });
     }
     nodes
@@ -1048,9 +1267,89 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
             continue;
         }
         let network = get_str("network").unwrap_or_else(|| "tcp".into());
-        if !matches!(network.to_ascii_lowercase().as_str(), "tcp" | "ws" | "grpc" | "h2" | "http" | "httpupgrade") {
+        let net_low = network.trim().to_ascii_lowercase();
+        if !matches!(
+            net_low.as_str(),
+            "tcp" | "raw" | "ws" | "websocket" | "grpc" | "h2" | "http" | "httpupgrade" | "xhttp" | "splithttp"
+        ) {
             continue;
         }
+
+        let yaml_str = |m: &serde_yaml::Mapping, key: &str| -> Option<String> {
+            m.get(serde_yaml::Value::String(key.to_string())).and_then(|v| match v {
+                serde_yaml::Value::String(s) => Some(s.clone()),
+                serde_yaml::Value::Number(n) => Some(n.to_string()),
+                serde_yaml::Value::Sequence(seq) => seq.first().and_then(|x| x.as_str().map(|s| s.to_string())),
+                _ => None,
+            })
+        };
+
+        let mut tr_path = String::new();
+        let mut tr_host = String::new();
+        let mut tr_svc = String::new();
+        let mut tr_mode = String::new();
+        match net_low.as_str() {
+            "ws" | "websocket" | "httpupgrade" => {
+                if let Some(wo) = map
+                    .get(serde_yaml::Value::String("ws-opts".into()))
+                    .and_then(|v| v.as_mapping())
+                {
+                    tr_path = yaml_str(wo, "path").unwrap_or_default();
+                    tr_host = wo
+                        .get(serde_yaml::Value::String("headers".into()))
+                        .and_then(|h| h.as_mapping())
+                        .and_then(|hm| {
+                            yaml_str(hm, "Host").or_else(|| yaml_str(hm, "host"))
+                        })
+                        .or_else(|| yaml_str(wo, "host"))
+                        .unwrap_or_default();
+                }
+            }
+            "xhttp" | "splithttp" => {
+                if let Some(xo) = map
+                    .get(serde_yaml::Value::String("xhttp-opts".into()))
+                    .or_else(|| map.get(serde_yaml::Value::String("splithttp-opts".into())))
+                    .and_then(|v| v.as_mapping())
+                {
+                    tr_path = yaml_str(xo, "path").unwrap_or_default();
+                    tr_host = yaml_str(xo, "host").unwrap_or_default();
+                    tr_mode = yaml_str(xo, "mode").unwrap_or_default();
+                }
+            }
+            "grpc" => {
+                if let Some(go) = map
+                    .get(serde_yaml::Value::String("grpc-opts".into()))
+                    .and_then(|v| v.as_mapping())
+                {
+                    tr_svc = yaml_str(go, "grpc-service-name")
+                        .or_else(|| yaml_str(go, "service-name"))
+                        .unwrap_or_default();
+                }
+            }
+            "h2" | "http" => {
+                if let Some(ho) = map
+                    .get(serde_yaml::Value::String("h2-opts".into()))
+                    .or_else(|| map.get(serde_yaml::Value::String("http-opts".into())))
+                    .and_then(|v| v.as_mapping())
+                {
+                    tr_path = yaml_str(ho, "path").unwrap_or_default();
+                    tr_host = yaml_str(ho, "host")
+                        .or_else(|| {
+                            ho.get(serde_yaml::Value::String("headers".into()))
+                                .and_then(|h| h.as_mapping())
+                                .and_then(|hm| yaml_str(hm, "Host").or_else(|| yaml_str(hm, "host")))
+                        })
+                        .unwrap_or_default();
+                }
+            }
+            _ => {}
+        }
+
+        let (transport, requires_xray) = match build_transport_ext(&net_low, &tr_path, &tr_host, &tr_svc, &tr_mode, None) {
+            Ok(tr) => tr,
+            Err(()) => continue,
+        };
+
         let raw_name = get_str("name");
         let sni = get_str("servername")
             .or_else(|| get_str("sni"))
@@ -1068,9 +1367,11 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
                 o.insert("server".into(), json!(server));
                 o.insert("server_port".into(), json!(port));
                 o.insert("uuid".into(), json!(uuid));
-                if let Some(flow) = get_str("flow") {
-                    if !flow.is_empty() {
-                        o.insert("flow".into(), json!(flow));
+                if transport.is_none() {
+                    if let Some(flow) = get_str("flow") {
+                        if !flow.is_empty() {
+                            o.insert("flow".into(), json!(flow));
+                        }
                     }
                 }
                 if get_bool("tls") {
@@ -1091,18 +1392,26 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
                     }
                     o.insert("tls".into(), Value::Object(tls));
                 }
+                if let Some(tr) = transport {
+                    o.insert("transport".into(), tr);
+                }
                 ("VLESS", Value::Object(o), uuid)
             }
             "trojan" => {
                 let Some(password) = get_str("password") else { continue };
-                let o = json!({
-                    "type": "trojan",
-                    "server": server,
-                    "server_port": port,
-                    "password": password,
-                    "tls": { "enabled": true, "server_name": sni, "insecure": insecure }
-                });
-                ("TROJAN", o, password)
+                let mut o = Map::new();
+                o.insert("type".into(), json!("trojan"));
+                o.insert("server".into(), json!(server));
+                o.insert("server_port".into(), json!(port));
+                o.insert("password".into(), json!(password));
+                o.insert(
+                    "tls".into(),
+                    json!({ "enabled": true, "server_name": sni, "insecure": insecure }),
+                );
+                if let Some(tr) = transport {
+                    o.insert("transport".into(), tr);
+                }
+                ("TROJAN", Value::Object(o), password)
             }
             "ss" => {
                 let Some(method) = get_str("cipher") else { continue };
@@ -1121,14 +1430,19 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
             }
             "hysteria2" => {
                 let Some(password) = get_str("password") else { continue };
-                let o = json!({
-                    "type": "hysteria2",
-                    "server": server,
-                    "server_port": port,
-                    "password": password,
-                    "tls": { "enabled": true, "server_name": sni, "insecure": insecure }
-                });
-                ("HY2", o, password)
+                let mut o = Map::new();
+                o.insert("type".into(), json!("hysteria2"));
+                o.insert("server".into(), json!(server));
+                o.insert("server_port".into(), json!(port));
+                o.insert("password".into(), json!(password));
+                o.insert("tls".into(), json!({ "enabled": true, "server_name": sni, "insecure": insecure }));
+                if let Some(up) = get_str("up").and_then(|s| parse_mbps_param(&s)) {
+                    o.insert("up_mbps".into(), json!(up));
+                }
+                if let Some(down) = get_str("down").and_then(|s| parse_mbps_param(&s)) {
+                    o.insert("down_mbps".into(), json!(down));
+                }
+                ("HY2", Value::Object(o), password)
             }
             "vmess" => {
                 let Some(uuid) = get_str("uuid") else { continue };
@@ -1144,10 +1458,24 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
                 if get_bool("tls") {
                     o.insert("tls".into(), json!({ "enabled": true, "server_name": sni, "insecure": insecure }));
                 }
+                if let Some(tr) = transport {
+                    o.insert("transport".into(), tr);
+                }
                 ("VMESS", Value::Object(o), uuid)
             }
             _ => continue,
         };
+
+        let up_mbps = out
+            .get("up_mbps")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .filter(|&n| n > 0);
+        let down_mbps = out
+            .get("down_mbps")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .filter(|&n| n > 0);
 
         let (name, country) = clean_name_and_country(raw_name.as_deref(), proto, &server);
         nodes.push(ParsedNode {
@@ -1159,8 +1487,11 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
             singbox_outbound: out,
             sni,
             insecure,
-            dedup_key: format!("{kind}|{server}|{port}|{auth_key}"),
+            dedup_key: format!("{kind}|{server}|{port}|{auth_key}|{net_low}"),
             country,
+            up_mbps,
+            down_mbps,
+            requires_xray,
         });
     }
     nodes
@@ -1367,7 +1698,57 @@ pub fn into_server_profile(id: i64, group_id: i64, node: ParsedNode, tcp_hint_ms
         ai_checked_at: None,
         quarantined: false,
         added_at: Utc::now().timestamp_millis(),
+        original_address: String::new(),
+        up_mbps: node.up_mbps,
+        down_mbps: node.down_mbps,
+        requires_xray: node.requires_xray,
     }
+}
+
+pub fn profile_dedup_key(profile: &ServerProfile) -> String {
+    let ob = profile.singbox_outbound.as_object();
+    let kind = ob
+        .and_then(|o| o.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| profile.protocol.to_ascii_lowercase());
+    let host = profile
+        .address
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    let auth = ob
+        .and_then(|o| {
+            o.get("uuid")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    let pass = o.get("password").and_then(|v| v.as_str())?;
+                    if kind == "shadowsocks" {
+                        let method = o.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        Some(format!("{method}:{pass}"))
+                    } else {
+                        Some(pass.to_string())
+                    }
+                })
+        })
+        .unwrap_or_default();
+    let net = ob
+        .and_then(|o| o.get("transport"))
+        .and_then(|t| t.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    let tr_detail = ob
+        .and_then(|o| o.get("transport"))
+        .and_then(|t| {
+            t.get("path")
+                .or_else(|| t.get("service_name"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("");
+    let sni = profile.sni.trim().to_ascii_lowercase();
+    format!("{kind}|{host}|{}|{auth}|{net}|{tr_detail}|{sni}", profile.port)
 }
 
 /// Re-validates and sanitizes persisted profiles loaded from legacy `state.json`.
@@ -1389,9 +1770,29 @@ pub fn sanitize_profile_legacy(profile: &mut ServerProfile) -> bool {
         {
             match parse_single_uri(&profile.raw_uri) {
                 Some(parsed) => {
+                    let preserved_cdn_ip = if !profile.original_address.trim().is_empty()
+                        && !profile.address.trim().is_empty()
+                        && profile.address != profile.original_address
+                    {
+                        Some(profile.address.clone())
+                    } else {
+                        None
+                    };
                     profile.singbox_outbound = parsed.singbox_outbound;
+                    if let Some(ip) = preserved_cdn_ip {
+                        if let Some(obj) = profile.singbox_outbound.as_object_mut() {
+                            obj.insert("server".into(), json!(ip));
+                        }
+                    }
                     profile.sni = parsed.sni;
                     profile.insecure = parsed.insecure;
+                    if profile.up_mbps.is_none() {
+                        profile.up_mbps = parsed.up_mbps;
+                    }
+                    if profile.down_mbps.is_none() {
+                        profile.down_mbps = parsed.down_mbps;
+                    }
+                    profile.requires_xray = parsed.requires_xray;
                 }
                 None => return false,
             }
@@ -1412,19 +1813,52 @@ pub fn sanitize_profile_legacy(profile: &mut ServerProfile) -> bool {
             return false;
         }
     }
-    if let Some(tr_type) = obj
-        .get("transport")
-        .and_then(|t| t.get("type"))
-        .and_then(|v| v.as_str())
-    {
-        if !matches!(
-            tr_type.to_ascii_lowercase().as_str(),
-            "ws" | "grpc" | "httpupgrade" | "http"
-        ) {
-            return false;
+    if let Some(tr) = obj.get_mut("transport").and_then(|t| t.as_object_mut()) {
+        if let Some(tr_type) = tr.get("type").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase()) {
+            if !matches!(
+                tr_type.as_str(),
+                "ws" | "grpc" | "httpupgrade" | "http" | "xhttp" | "splithttp"
+            ) {
+                return false;
+            }
+            if tr_type == "splithttp" {
+                tr.insert("type".into(), json!("xhttp"));
+            }
+            if tr_type == "xhttp" || tr_type == "splithttp" {
+                profile.requires_xray = true;
+            }
         }
     }
     crate::config_builder::sanitize_singbox_outbound(obj, false);
+
+    let proto_label = if !profile.protocol.trim().is_empty() {
+        profile.protocol.trim().to_string()
+    } else {
+        match kind.as_str() {
+            "vless" => "VLESS".to_string(),
+            "vmess" => "VMESS".to_string(),
+            "trojan" => "TROJAN".to_string(),
+            "shadowsocks" => "SS".to_string(),
+            "hysteria2" => "HY2".to_string(),
+            "tuic" => "TUIC".to_string(),
+            _ => "PROXY".to_string(),
+        }
+    };
+    let (cleaned_name, detected_country) =
+        clean_name_and_country(Some(&profile.name), &proto_label, &profile.address);
+
+    if profile.country_verified && !profile.country.trim().is_empty() && profile.country != "WW" {
+        profile.name = sync_country_prefix_in_name(&cleaned_name, &profile.country);
+    } else if detected_country != "WW" {
+        profile.country = detected_country;
+        profile.name = cleaned_name;
+    } else if !profile.country.trim().is_empty() && profile.country != "WW" {
+        profile.name = sync_country_prefix_in_name(&cleaned_name, &profile.country);
+    } else {
+        profile.country = "WW".to_string();
+        profile.name = cleaned_name;
+    }
+
     true
 }
 
@@ -1433,38 +1867,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_zero_port_and_bad_uuid() {
+    fn rejects_zero_port_and_bad_uuid_and_invalid_transport() {
         assert!(parse_single_uri("vless://not-a-uuid@1.2.3.4:443?security=tls#test").is_none());
         assert!(parse_single_uri(
             "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:0?security=tls#zero"
         )
         .is_none());
         assert!(parse_single_uri(
-            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=reality&pbk=abc&type=xhttp#xhttp"
+            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=reality&pbk=abc&type=kcp#kcp"
         )
         .is_none());
     }
 
     #[test]
-    fn parses_valid_vless_reality_and_hy2() {
+    fn parses_xhttp_with_extra_and_hy2_brutal_params() {
+        let xhttp = parse_single_uri(
+            "vless://11111111-1111-1111-1111-111111111111@edge.example.com:443?security=reality&pbk=pub123&type=xhttp&mode=packet-up&path=%2Fsplit&extra=%7B%22xmux%22%3A%7B%22maxConcurrency%22%3A%228-16%22%7D%7D#NL%20XHTTP"
+        )
+        .expect("valid vless xhttp");
+        assert!(xhttp.requires_xray);
+        assert_eq!(xhttp.singbox_outbound["transport"]["type"], "xhttp");
+        assert_eq!(xhttp.singbox_outbound["transport"]["mode"], "packet-up");
+        assert_eq!(xhttp.singbox_outbound["transport"]["path"], "/split");
+        assert_eq!(xhttp.singbox_outbound["transport"]["extra"]["xmux"]["maxConcurrency"], "8-16");
+
         let vless = parse_single_uri(
             "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=reality&sni=example.com&pbk=pub123&sid=a1b2&flow=xtls-rprx-vision-udp443#DE%20Fast"
         ).expect("valid vless reality");
         assert_eq!(vless.protocol, "VLESS-REALITY");
         assert_eq!(vless.country, "DE");
+        assert!(!vless.requires_xray);
         assert_eq!(
             vless.singbox_outbound.get("flow").and_then(|v| v.as_str()),
             Some("xtls-rprx-vision")
         );
 
-        let hy2 = parse_single_uri("hy2://secret@8.8.8.8:8443?sni=cdn.example.com#FI%20Nordic")
-            .expect("valid hy2");
+        let hy2 = parse_single_uri(
+            "hy2://secret@8.8.8.8:8443?sni=cdn.example.com&upmbps=120&downmbps=300&mport=20000-20500#FI%20Nordic"
+        )
+        .expect("valid hy2");
         assert_eq!(hy2.protocol, "HY2");
         assert_eq!(hy2.country, "FI");
+        assert_eq!(hy2.up_mbps, Some(120));
+        assert_eq!(hy2.down_mbps, Some(300));
+        assert_eq!(hy2.singbox_outbound["up_mbps"], 120);
+        assert_eq!(hy2.singbox_outbound["down_mbps"], 300);
+        assert_eq!(hy2.singbox_outbound["server_ports"][0], "20000:20500");
     }
 
     #[test]
-    fn clash_yaml_rejects_empty_reality_key_and_zero_port() {
+    fn shadowsocks_rejects_external_plugin_uris() {
+        assert!(parse_single_uri(
+            "ss://aes-256-gcm:pass@1.2.3.4:443/?plugin=v2ray-plugin%3Btls#PluginSS"
+        )
+        .is_none());
+        assert!(parse_single_uri("ss://aes-256-gcm:pass@1.2.3.4:443#PlainSS").is_some());
+    }
+
+    #[test]
+    fn clash_yaml_extracts_transports_and_rejects_bad_nodes() {
         let yaml = r#"
 proxies:
   - name: BadZeroPort
@@ -1480,14 +1941,57 @@ proxies:
     tls: true
     reality-opts:
       public-key: ""
-  - name: GoodTrojan
+  - name: GoodWsVless
+    type: vless
+    server: 9.8.7.6
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    network: ws
+    ws-opts:
+      path: /ws-edge
+      headers:
+        Host: cdn.example.com
+  - name: GoodGrpcTrojan
     type: trojan
     server: 5.6.7.8
     port: 443
     password: pass
+    network: grpc
+    grpc-opts:
+      grpc-service-name: tun-svc
 "#;
         let nodes = parse_clash_yaml(yaml);
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].address, "5.6.7.8");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].singbox_outbound["transport"]["type"], "ws");
+        assert_eq!(nodes[0].singbox_outbound["transport"]["path"], "/ws-edge");
+        assert_eq!(
+            nodes[0].singbox_outbound["transport"]["headers"]["Host"],
+            "cdn.example.com"
+        );
+        assert_eq!(nodes[1].singbox_outbound["transport"]["type"], "grpc");
+        assert_eq!(
+            nodes[1].singbox_outbound["transport"]["service_name"],
+            "tun-svc"
+        );
+    }
+
+    #[test]
+    fn sanitize_legacy_cleans_name_idempotently_and_keeps_verified_country() {
+        let parsed = parse_single_uri(
+            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=tls#t.me/spam%20DE%20Frankfurt"
+        )
+        .unwrap();
+        let mut prof = into_server_profile(1, 1, parsed, Some(50));
+        prof.name = "t.me/spamchannel Amsterdam Exit".into();
+        prof.country = "NL".into();
+        prof.country_verified = true;
+
+        assert!(sanitize_profile_legacy(&mut prof));
+        assert_eq!(prof.country, "NL");
+        assert!(prof.name.starts_with("[NL] VLESS · Amsterdam Exit"));
+        let once = prof.name.clone();
+        assert!(sanitize_profile_legacy(&mut prof));
+        assert_eq!(prof.name, once);
     }
 }

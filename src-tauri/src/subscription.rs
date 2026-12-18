@@ -18,7 +18,7 @@ use url::Url;
 
 const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
-const FETCH_TIMEOUT_SECS: u64 = 4;
+const FETCH_TIMEOUT_SECS: u64 = 12;
 
 async fn validate_public_url(raw: &str) -> Result<Url, String> {
     let url = Url::parse(raw).map_err(|e| format!("Invalid subscription URL: {e}"))?;
@@ -415,7 +415,7 @@ where
             true,
             12,
             0,
-            "Downloading subscription (4s timeout)...".into(),
+            "Downloading subscription (12s timeout)...".into(),
         );
         let text = match tokio::select! {
             _ = cancel.cancelled() => Err("Download cancelled by user".to_string()),
@@ -469,7 +469,7 @@ where
         true,
         12,
         0,
-        "Downloading server pool (4s mirror failover)...".into(),
+        "Downloading server pool (12s mirror failover)...".into(),
     );
     let (payload, winning_url) = match fetch_subscription_with_fallbacks(urls, cancel).await {
         Ok(res) => res,

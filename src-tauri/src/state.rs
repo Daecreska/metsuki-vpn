@@ -227,9 +227,22 @@ pub fn load_persisted_state(paths: &SutemiPaths) -> PersistedState {
     } else {
         state.preferences.mode = "tun".to_string();
     }
+    state.preferences.routing_mode =
+        crate::types::normalize_routing_mode(&state.preferences.routing_mode);
+    if state.preferences.leak_guard.fragment_length.trim().is_empty() {
+        state.preferences.leak_guard.fragment_length = "100-200".to_string();
+    }
+    if state.preferences.leak_guard.fragment_interval.trim().is_empty() {
+        state.preferences.leak_guard.fragment_interval = "10-20".to_string();
+    }
     if let Some(sel) = state.selected_profile_id {
         if !state.profiles.iter().any(|p| p.id == sel) {
             state.selected_profile_id = state.profiles.first().map(|p| p.id);
+        }
+    }
+    if let Some(bridge_id) = state.preferences.relay_bridge_profile_id {
+        if !state.profiles.iter().any(|p| p.id == bridge_id) {
+            state.preferences.relay_bridge_profile_id = None;
         }
     }
     let max_profile_id = state.profiles.iter().map(|p| p.id).max().unwrap_or(0);

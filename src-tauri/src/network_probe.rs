@@ -1,20 +1,23 @@
 use crate::ai_radar::{fetch_exit_ip_info, measure_tunnel_speed};
-use crate::config_builder::{build_probe_singbox_config, node_tag, prepare_outbound};
+use crate::config_builder::{
+    build_probe_singbox_config, build_probe_singbox_config_with_mixed, node_tag, prepare_outbound,
+};
 use crate::core_manager::{
     build_local_api_client, clash_switch_selector, clash_test_delay, generate_session_secret,
     pick_free_port, push_log, spawn_core_process, validate_singbox_config, wait_for_core_ready,
 };
 use crate::state::{write_json_atomic, SutemiPaths};
 use crate::types::{CoreKind, LatencyProgressEvent, ServerProfile};
-use reqwest::Client;
+use reqwest::{Client, Proxy};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-pub const DELAY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
+pub const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 pub const PROBE_DELAY_TIMEOUT_MS: u64 = 3500;
 const PROBE_BATCH_SIZE: usize = 48;
 
@@ -494,19 +497,70 @@ where
     Ok((verified, cancelled))
 }
 
-/// Connection Racing: probes top-10 candidates in parallel via ephemeral sing-box Clash API
-/// using warm-up + 2nd warm ping and returns the fastest genuinely responding server ID + RTT.
+#[derive(Debug, Clone)]
+pub struct RaceOutcome {
+    pub winner_id: i64,
+    pub winner_ms: i64,
+    pub winner_bps: u64,
+    pub measured: HashMap<i64, (i64, u64)>,
+}
+
+async fn quick_256k_throughput_bps(proxy_url: &str) -> u64 {
+    let Ok(proxy) = Proxy::all(proxy_url) else {
+        return 0;
+    };
+    let Ok(client) = Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_millis(1500))
+        .connect_timeout(Duration::from_millis(900))
+        .build()
+    else {
+        return 0;
+    };
+    let started = Instant::now();
+    let Ok(resp) = client
+        .get("https://speed.cloudflare.com/__down?bytes=262144")
+        .header("User-Agent", "Sutemi-Race/2.0")
+        .send()
+        .await
+    else {
+        return 0;
+    };
+    if !resp.status().is_success() {
+        return 0;
+    }
+    let Ok(bytes) = resp.bytes().await else {
+        return 0;
+    };
+    let secs = started.elapsed().as_secs_f64().max(0.015);
+    ((bytes.len() as f64 * 8.0) / secs) as u64
+}
+
+/// Two-stage Connection Racing:
+/// Stage 1: probes top-10 candidates in parallel via ephemeral sing-box Clash API (warm-up + 2nd ping).
+/// Stage 2: takes top-6 live responders and benchmarks a fast 256 KB HTTPS burst through an ephemeral mixed port,
+/// picking the winner by composite `speed_mbps / (latency_ms + 30.0)`.
 pub async fn race_top_candidates(
     singbox_bin: &Path,
     paths: &SutemiPaths,
     candidates: &[ServerProfile],
     logs: Arc<Mutex<VecDeque<String>>>,
-) -> Result<(i64, i64), String> {
+) -> Result<RaceOutcome, String> {
     if candidates.is_empty() {
         return Err("No candidate servers available for Connection Racing".into());
     }
-    let raw_top: Vec<ServerProfile> = candidates.iter().take(10).cloned().collect();
+    let raw_top: Vec<ServerProfile> = candidates
+        .iter()
+        .filter(|p| !p.requires_xray)
+        .take(10)
+        .cloned()
+        .collect();
+    if raw_top.is_empty() {
+        return Err("No compatible sing-box candidates available for Connection Racing".into());
+    }
+
     let clash_port = pick_free_port()?;
+    let mixed_port = pick_free_port()?;
     let secret = generate_session_secret();
     let cfg_path = paths
         .data_dir
@@ -529,7 +583,7 @@ pub async fn race_top_candidates(
         return Err("None of the top candidate servers have a valid configuration".into());
     }
 
-    let cfg = build_probe_singbox_config(&top, clash_port, &secret);
+    let cfg = build_probe_singbox_config_with_mixed(&top, Some(mixed_port), clash_port, &secret);
     let client = build_local_api_client();
 
     let mut probe_core = match spawn_core_process(
@@ -537,7 +591,7 @@ pub async fn race_top_candidates(
         singbox_bin,
         &cfg_path,
         &cfg,
-        0,
+        mixed_port,
         clash_port,
         secret.clone(),
         Arc::clone(&logs),
@@ -572,21 +626,65 @@ pub async fn race_top_candidates(
         }));
     }
 
-    let mut best: Option<(i64, i64)> = None;
+    let mut stage1: Vec<(i64, i64)> = Vec::new();
     for h in handles {
         if let Ok(Some((pid, ms))) = h.await {
-            match best {
-                Some((_, best_ms)) if ms < best_ms => best = Some((pid, ms)),
-                None => best = Some((pid, ms)),
-                _ => {}
+            if ms > 0 {
+                stage1.push((pid, ms));
             }
+        }
+    }
+    stage1.sort_by_key(|&(_, ms)| ms);
+
+    let mut measured: HashMap<i64, (i64, u64)> = HashMap::new();
+    for &(pid, ms) in &stage1 {
+        measured.insert(pid, (ms, 0));
+    }
+
+    let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+    let mut best: Option<(i64, i64, u64, f64)> = None;
+
+    for &(pid, rtt_ms) in stage1.iter().take(6) {
+        let tag = node_tag(pid);
+        let bps = if clash_switch_selector(&client, clash_port, &secret, "Probe-Select", &tag)
+            .await
+            .is_ok()
+        {
+            quick_256k_throughput_bps(&proxy_url).await
+        } else {
+            0
+        };
+        measured.insert(pid, (rtt_ms, bps));
+
+        let speed_mbps = if bps > 0 {
+            bps as f64 / 1_000_000.0
+        } else {
+            0.05
+        };
+        let score = speed_mbps / (rtt_ms as f64 + 30.0);
+        match best {
+            Some((_, _, _, best_score)) if score > best_score => {
+                best = Some((pid, rtt_ms, bps, score));
+            }
+            None => {
+                best = Some((pid, rtt_ms, bps, score));
+            }
+            _ => {}
         }
     }
 
     probe_core.stop().await;
     let _ = std::fs::remove_file(&cfg_path);
 
-    best.ok_or_else(|| "None of the top 10 servers responded during Connection Racing".into())
+    let (winner_id, winner_ms, winner_bps, _) =
+        best.ok_or_else(|| "None of the top 10 servers responded during Connection Racing".to_string())?;
+
+    Ok(RaceOutcome {
+        winner_id,
+        winner_ms,
+        winner_bps,
+        measured,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -611,8 +709,8 @@ pub async fn run_speed_ip_scan<F>(
 where
     F: FnMut(LatencyProgressEvent),
 {
-    let total = targets.len();
-    if total == 0 {
+    let total_requested = targets.len();
+    if total_requested == 0 {
         return Ok((Vec::new(), false));
     }
 
@@ -623,15 +721,50 @@ where
         .data_dir
         .join(format!("probe-speed-ip-{}.json", std::process::id()));
 
-    let mut outbounds: Vec<serde_json::Value> = Vec::with_capacity(targets.len() + 3);
-    let node_tags: Vec<String> = targets.iter().map(|p| node_tag(p.id)).collect();
+    let valid_targets = filter_valid_probe_chunk(
+        singbox_bin,
+        &cfg_path,
+        targets,
+        clash_port,
+        &secret,
+        &cancel,
+        &logs,
+    )
+    .await;
+
+    if cancel.is_cancelled() {
+        let _ = std::fs::remove_file(&cfg_path);
+        on_progress(LatencyProgressEvent {
+            kind: "speed_ip".into(),
+            scanning: false,
+            single: false,
+            cancelled: true,
+            total: total_requested,
+            done: 0,
+            online_count: 0,
+            label: String::new(),
+            active_ids: Vec::new(),
+            target_ids: Vec::new(),
+            delta_completed: HashMap::new(),
+        });
+        return Ok((Vec::new(), true));
+    }
+
+    if valid_targets.is_empty() {
+        let _ = std::fs::remove_file(&cfg_path);
+        return Err("None of the selected servers have a valid sing-box configuration".into());
+    }
+
+    let total = valid_targets.len();
+    let mut outbounds: Vec<serde_json::Value> = Vec::with_capacity(valid_targets.len() + 3);
+    let node_tags: Vec<String> = valid_targets.iter().map(|p| node_tag(p.id)).collect();
     outbounds.push(json!({
         "type": "selector",
         "tag": "Probe-Select",
         "outbounds": node_tags,
         "default": node_tags[0]
     }));
-    for p in &targets {
+    for p in &valid_targets {
         outbounds.push(prepare_outbound(p, false));
     }
     outbounds.push(json!({ "type": "direct", "tag": "direct" }));
@@ -639,7 +772,7 @@ where
     let cfg = json!({
         "log": { "level": "warn", "timestamp": false },
         "dns": {
-            "servers": [{ "tag": "dns-local", "address": "1.1.1.1", "strategy": "ipv4_only", "detour": "direct" }],
+            "servers": [{ "tag": "dns-local", "type": "local", "detour": "direct" }],
             "strategy": "ipv4_only"
         },
         "inbounds": [{
@@ -690,11 +823,11 @@ where
     }
 
     let proxy_url = format!("http://127.0.0.1:{mixed_port}");
-    let target_ids: Vec<i64> = targets.iter().map(|p| p.id).collect();
+    let target_ids: Vec<i64> = valid_targets.iter().map(|p| p.id).collect();
     let mut outcomes = Vec::with_capacity(total);
     let mut cancelled = false;
 
-    for (idx, p) in targets.iter().enumerate() {
+    for (idx, p) in valid_targets.iter().enumerate() {
         if cancel.is_cancelled() {
             cancelled = true;
             break;

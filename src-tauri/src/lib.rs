@@ -1,9 +1,12 @@
 pub mod ai_radar;
+pub mod cdn_optimizer;
 pub mod commands;
 pub mod config_builder;
 pub mod core_manager;
 pub mod country;
+pub mod helper_service;
 pub mod network_doctor;
+pub mod network_monitor;
 pub mod network_probe;
 pub mod parser;
 pub mod proxy_guard;
@@ -11,16 +14,26 @@ pub mod self_healing;
 pub mod state;
 pub mod subscription;
 pub mod types;
+pub mod wfp_killswitch;
 
-use crate::config_builder::{build_singbox_config, build_xray_config, compute_standby_pool};
+use crate::config_builder::{
+    build_singbox_config_with_opts, build_xray_config_with_opts,
+    build_xray_tun_bridge_singbox_config, compute_standby_pool, singbox_supports_tls_fragment,
+};
 use crate::core_manager::{
     build_local_api_client, detect_core_version, generate_session_secret, is_port_bind_error,
-    is_process_elevated, pick_free_port, push_log, spawn_core_process, validate_singbox_config,
+    is_process_elevated, pick_free_port, push_log, spawn_core_process,
+    spawn_helper_managed_core, spawn_xray_tun_bridge_processes, validate_singbox_config,
     wait_for_core_ready, RunningCore,
 };
+use crate::helper_service::{
+    ensure_windows_firewall_rules_sync, query_helper_status, run_helper_service_dispatcher,
+    run_install_helper_elevated, send_helper_command, HelperRequest,
+};
+use crate::network_monitor::NetworkChangeGuard;
 use crate::proxy_guard::{
     disable_system_proxy, enable_system_proxy, install_console_ctrl_handler,
-    recover_stale_proxy_on_startup, restore_proxy_emergency_sync,
+    recover_stale_proxy_on_startup, restore_proxy_emergency_sync, set_wake_notifier,
 };
 use crate::state::{
     builtin_sources, load_persisted_state, save_persisted_state, write_json_atomic, SutemiPaths,
@@ -28,14 +41,15 @@ use crate::state::{
 use crate::types::{
     CoreKind, EngineMeta, FullSnapshot, LiveStats, PersistedState, SmartSubMeta, TunnelStatus,
 };
+use crate::wfp_killswitch::{KillSwitchConfig, WfpKillSwitch};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 pub struct RuntimeState {
@@ -61,6 +75,10 @@ impl Default for RuntimeState {
                 core_path: String::new(),
                 is_preview: false,
                 is_admin: is_process_elevated(),
+                helper_service_installed: false,
+                helper_service_running: false,
+                wfp_killswitch_active: false,
+                xray_version: String::new(),
             },
             status: TunnelStatus {
                 state: "stopped".into(),
@@ -90,7 +108,12 @@ pub struct SharedEngine {
     pub scan_cancel: Mutex<Option<CancellationToken>>,
     pub ai_check_cancel: Mutex<Option<CancellationToken>>,
     pub ai_check_generation: AtomicU64,
+    pub is_connected: AtomicBool,
+    pub connect_op_lock: Mutex<()>,
     pub logs: Arc<StdMutex<VecDeque<String>>>,
+    pub wake_notify: Arc<Notify>,
+    pub wfp_guard: Mutex<Option<WfpKillSwitch>>,
+    pub _net_monitor: StdMutex<Option<NetworkChangeGuard>>,
 }
 
 impl SharedEngine {
@@ -98,6 +121,9 @@ impl SharedEngine {
         let persisted = load_persisted_state(&paths);
         let logs = Arc::new(StdMutex::new(VecDeque::with_capacity(400)));
         push_log(&logs, "Sutemi 2.0 standalone engine initialized");
+        let wake_notify = Arc::new(Notify::new());
+        set_wake_notifier(Arc::clone(&wake_notify));
+        let net_guard = network_monitor::start_monitor(Arc::clone(&wake_notify));
         Self {
             paths,
             persisted: Mutex::new(persisted),
@@ -107,7 +133,12 @@ impl SharedEngine {
             scan_cancel: Mutex::new(None),
             ai_check_cancel: Mutex::new(None),
             ai_check_generation: AtomicU64::new(0),
+            is_connected: AtomicBool::new(false),
+            connect_op_lock: Mutex::new(()),
             logs,
+            wake_notify,
+            wfp_guard: Mutex::new(None),
+            _net_monitor: StdMutex::new(net_guard),
         }
     }
 
@@ -129,29 +160,48 @@ impl SharedEngine {
         let xray_bin = self.paths.resolve_core_binary(CoreKind::Xray);
         let wintun_ok = self.paths.has_wintun();
 
-        let (active_kind, active_bin) = match preferred_kind {
-            CoreKind::Xray if xray_bin.is_some() => (CoreKind::Xray, xray_bin.clone()),
-            _ if singbox_bin.is_some() => (CoreKind::SingBox, singbox_bin.clone()),
-            _ if xray_bin.is_some() => (CoreKind::Xray, xray_bin.clone()),
-            _ => (preferred_kind, None),
+        let singbox_ver = match &singbox_bin {
+            Some(bin) => detect_core_version(bin, CoreKind::SingBox).await,
+            None => String::new(),
+        };
+        let xray_ver = match &xray_bin {
+            Some(bin) => detect_core_version(bin, CoreKind::Xray).await,
+            None => String::new(),
         };
 
-        let (phase, message, core_version, core_path) = if let Some(bin) = active_bin {
-            let ver = detect_core_version(&bin, active_kind).await;
+        let (active_kind, active_bin, core_version) = match preferred_kind {
+            CoreKind::Xray if xray_bin.is_some() => (CoreKind::Xray, xray_bin.clone(), xray_ver.clone()),
+            _ if singbox_bin.is_some() => (CoreKind::SingBox, singbox_bin.clone(), singbox_ver.clone()),
+            _ if xray_bin.is_some() => (CoreKind::Xray, xray_bin.clone(), xray_ver.clone()),
+            _ => (preferred_kind, None, String::new()),
+        };
+
+        let (helper_installed, helper_running) = query_helper_status();
+        let wfp_active = if self.wfp_guard.lock().await.is_some() {
+            true
+        } else if helper_running {
+            send_helper_command(HelperRequest::QueryStatus)
+                .map(|r| r.ok && r.wfp_active)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        let (phase, message, core_path) = if let Some(bin) = active_bin {
             push_log(
                 &self.logs,
-                format!("Core ready: {} ({}) at {}", active_kind.as_str(), ver, bin.display()),
+                format!(
+                    "Core ready: {} ({}) at {}",
+                    active_kind.as_str(),
+                    core_version,
+                    bin.display()
+                ),
             );
-            (
-                "ready".to_string(),
-                String::new(),
-                ver,
-                bin.display().to_string(),
-            )
+            ("ready".to_string(), String::new(), bin.display().to_string())
         } else {
             let msg = "sing-box.exe not found in runtime/core/. Run setup.ps1 to install the official core.".to_string();
             push_log(&self.logs, msg.as_str());
-            ("error".to_string(), msg, String::new(), String::new())
+            ("error".to_string(), msg, String::new())
         };
 
         let mut rt = self.runtime.lock().await;
@@ -166,10 +216,89 @@ impl SharedEngine {
             core_path,
             is_preview: false,
             is_admin: is_process_elevated(),
+            helper_service_installed: helper_installed,
+            helper_service_running: helper_running,
+            wfp_killswitch_active: wfp_active,
+            xray_version: xray_ver,
         };
         if !core_version.is_empty() {
             rt.status.version = core_version;
         }
+    }
+
+    pub async fn apply_wfp_killswitch(&self, enabled: bool) -> Result<bool, String> {
+        let singbox_path = self
+            .paths
+            .resolve_core_binary(CoreKind::SingBox)
+            .map(|p| p.display().to_string());
+        let xray_path = self
+            .paths
+            .resolve_core_binary(CoreKind::Xray)
+            .map(|p| p.display().to_string());
+        let app_path = std::env::current_exe()
+            .ok()
+            .map(|p| p.display().to_string());
+
+        let (_, helper_running) = query_helper_status();
+
+        if !enabled {
+            {
+                let mut g = self.wfp_guard.lock().await;
+                *g = None;
+            }
+            if helper_running {
+                let _ = send_helper_command(HelperRequest::SetKillSwitch {
+                    enabled: false,
+                    allow_lan: true,
+                    singbox_path,
+                    xray_path,
+                    app_path,
+                });
+            }
+            let mut rt = self.runtime.lock().await;
+            rt.engine.wfp_killswitch_active = false;
+            return Ok(false);
+        }
+
+        if helper_running {
+            let resp = send_helper_command(HelperRequest::SetKillSwitch {
+                enabled: true,
+                allow_lan: true,
+                singbox_path,
+                xray_path,
+                app_path,
+            })?;
+            if !resp.ok {
+                return Err(resp
+                    .error
+                    .unwrap_or_else(|| "Helper failed to enable WFP Kill Switch".into()));
+            }
+            let mut rt = self.runtime.lock().await;
+            rt.engine.wfp_killswitch_active = resp.wfp_active;
+            return Ok(resp.wfp_active);
+        }
+
+        if !is_process_elevated() {
+            return Err(
+                "WFP Kill Switch requires Administrator privileges or SutemiHelper service."
+                    .into(),
+            );
+        }
+
+        let cfg = KillSwitchConfig {
+            allow_lan: true,
+            singbox_path,
+            xray_path,
+            app_path,
+        };
+        let guard = wfp_killswitch::activate(&cfg)?;
+        {
+            let mut g = self.wfp_guard.lock().await;
+            *g = Some(guard);
+        }
+        let mut rt = self.runtime.lock().await;
+        rt.engine.wfp_killswitch_active = true;
+        Ok(true)
     }
 
     pub async fn persist_now(&self) {
@@ -222,8 +351,9 @@ impl SharedEngine {
         }
     }
 
-    pub async fn disconnect_inner(&self) -> Result<(), String> {
+    pub async fn disconnect_locked(&self) -> Result<(), String> {
         self.cancel_active_ai_check().await;
+        let _ = self.apply_wfp_killswitch(false).await;
         {
             let mut core_guard = self.core.lock().await;
             if let Some(mut running) = core_guard.take() {
@@ -239,6 +369,8 @@ impl SharedEngine {
         if let Err(e) = disable_system_proxy(&self.paths.proxy_backup_file) {
             push_log(&self.logs, format!("System proxy restore warning: {e}"));
         }
+
+        self.is_connected.store(false, Ordering::SeqCst);
 
         {
             let mut rt = self.runtime.lock().await;
@@ -262,7 +394,12 @@ impl SharedEngine {
         Ok(())
     }
 
-    pub async fn connect_inner(&self, profile_id: i64) -> Result<(), String> {
+    pub async fn disconnect_inner(&self) -> Result<(), String> {
+        let _op = self.connect_op_lock.lock().await;
+        self.disconnect_locked().await
+    }
+
+    pub async fn connect_locked(&self, profile_id: i64) -> Result<(), String> {
         let (profiles, prefs) = {
             let p = self.persisted.lock().await;
             (p.profiles.clone(), p.preferences.clone())
@@ -274,10 +411,32 @@ impl SharedEngine {
             .cloned()
             .ok_or_else(|| format!("Server profile #{profile_id} not found"))?;
 
+        let bridge_profile = prefs
+            .relay_bridge_profile_id
+            .and_then(|bid| {
+                if bid == profile_id {
+                    None
+                } else {
+                    profiles.iter().find(|p| p.id == bid).cloned()
+                }
+            });
+
+        let (singbox_ver, xray_ver) = {
+            let rt = self.runtime.lock().await;
+            (
+                rt.engine.core_version.clone(),
+                rt.engine.xray_version.clone(),
+            )
+        };
+        let singbox_bin = self.paths.resolve_core_binary(CoreKind::SingBox);
+        let xray_bin = self.paths.resolve_core_binary(CoreKind::Xray);
+
         let want_tun = prefs.mode.eq_ignore_ascii_case("tun");
-        if want_tun && !is_process_elevated() {
+        let (_, helper_running) = query_helper_status();
+
+        if want_tun && !is_process_elevated() && !helper_running {
             return Err(
-                "TUN_REQUIRES_ADMIN: Administrator privileges are required for TUN Mode. Elevate Sutemi or switch to System Proxy."
+                "TUN_REQUIRES_ADMIN: Administrator privileges or SutemiHelper service are required for TUN Mode. Install Helper or restart as Administrator."
                     .into(),
             );
         }
@@ -288,41 +447,138 @@ impl SharedEngine {
             );
         }
 
-        let core_kind = if want_tun {
-            CoreKind::SingBox
-        } else {
-            prefs.core_kind
+        let sb_supports_frag = singbox_supports_tls_fragment(&singbox_ver);
+        let needs_xray_for_transport = target.requires_xray
+            || bridge_profile.as_ref().map(|b| b.requires_xray).unwrap_or(false);
+        let needs_xray_for_fragment = prefs.leak_guard.dpi_bypass_fragment && !sb_supports_frag;
+
+        if needs_xray_for_transport && xray_bin.is_none() {
+            return Err(
+                "Selected XHTTP/SplitHTTP profile requires xray.exe in runtime/core/. Run setup.ps1 -WithXray."
+                    .into(),
+            );
+        }
+
+        let use_xray_engine = match (prefs.core_kind, xray_bin.is_some()) {
+            (_, true) if needs_xray_for_transport => true,
+            (CoreKind::Xray, true) => true,
+            (_, true) if needs_xray_for_fragment => {
+                push_log(
+                    &self.logs,
+                    "Routing through Xray core for TLS Fragmentation (sing-box < 1.12 detected)",
+                );
+                true
+            }
+            (CoreKind::Xray, false) => {
+                return Err(
+                    "xray.exe not found in runtime/core/. Run setup.ps1 -WithXray or switch Core to sing-box."
+                        .into(),
+                );
+            }
+            _ => {
+                if needs_xray_for_fragment {
+                    push_log(
+                        &self.logs,
+                        "xray.exe not installed; DPI TLS Fragmentation requires xray.exe on sing-box 1.11.x",
+                    );
+                }
+                false
+            }
         };
-
-        let bin_path = self
-            .paths
-            .resolve_core_binary(core_kind)
-            .or_else(|| self.paths.resolve_core_binary(CoreKind::SingBox))
-            .ok_or_else(|| {
-                "Core binary (sing-box.exe) not found in runtime/core/. Run setup.ps1.".to_string()
-            })?;
-
-        let actual_kind = if bin_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.to_ascii_lowercase().contains("xray"))
-            .unwrap_or(false)
-        {
-            CoreKind::Xray
-        } else {
-            CoreKind::SingBox
-        };
-
-        // Stop any existing tunnel cleanly before starting the new one
-        self.disconnect_inner().await?;
 
         let mut mixed_port = pick_free_port()?;
         let mut clash_port = pick_free_port()?;
         let clash_secret = generate_session_secret();
+        let xray_bridge_cfg_path = self.paths.data_dir.join("runtime-xray-bridge.json");
+
+        // Ensure Windows Firewall allows outbound/inbound packets cleanly without popup prompts
+        let sb_str = singbox_bin.as_ref().map(|p| p.display().to_string());
+        let xr_str = xray_bin.as_ref().map(|p| p.display().to_string());
+        if is_process_elevated() {
+            ensure_windows_firewall_rules_sync(sb_str.as_deref(), xr_str.as_deref());
+        } else if helper_running {
+            let _ = send_helper_command(HelperRequest::EnsureFirewall {
+                singbox_path: sb_str,
+                xray_path: xr_str,
+            });
+        }
 
         let mut active_pool: Vec<crate::types::ServerProfile> = profiles.clone();
-        let (mut config_json, mut standby_ids) = match actual_kind {
-            CoreKind::SingBox => build_singbox_config(
+
+        enum LaunchPlan {
+            SingBoxOnly {
+                bin: std::path::PathBuf,
+                cfg: serde_json::Value,
+                standby_ids: Vec<i64>,
+            },
+            XrayProxyOnly {
+                bin: std::path::PathBuf,
+                cfg: serde_json::Value,
+                standby_ids: Vec<i64>,
+            },
+            XrayTunBridge {
+                singbox_bin: std::path::PathBuf,
+                singbox_cfg: serde_json::Value,
+                xray_bin: std::path::PathBuf,
+                xray_cfg: serde_json::Value,
+                xray_socks_port: u16,
+                standby_ids: Vec<i64>,
+            },
+        }
+
+        let mut plan = if use_xray_engine && want_tun {
+            let sb_bin = singbox_bin.clone().ok_or_else(|| {
+                "TUN Bridge Mode requires sing-box.exe alongside xray.exe in runtime/core/.".to_string()
+            })?;
+            let xr_bin = xray_bin.clone().unwrap();
+            let xray_socks_port = pick_free_port()?;
+            let xray_cfg = build_xray_config_with_opts(
+                &target,
+                &prefs,
+                mixed_port,
+                Some(xray_socks_port),
+                bridge_profile.as_ref(),
+                &xray_ver,
+            )?;
+            let singbox_cfg = build_xray_tun_bridge_singbox_config(
+                &target,
+                bridge_profile.as_ref(),
+                &prefs,
+                xray_socks_port,
+                mixed_port,
+                clash_port,
+                &clash_secret,
+                &singbox_ver,
+            );
+            LaunchPlan::XrayTunBridge {
+                singbox_bin: sb_bin,
+                singbox_cfg,
+                xray_bin: xr_bin,
+                xray_cfg,
+                xray_socks_port,
+                standby_ids: Vec::new(),
+            }
+        } else if use_xray_engine {
+            let xr_bin = xray_bin.clone().unwrap();
+            let cfg = build_xray_config_with_opts(
+                &target,
+                &prefs,
+                mixed_port,
+                None,
+                bridge_profile.as_ref(),
+                &xray_ver,
+            )?;
+            let (standby, _) = compute_standby_pool(&active_pool, profile_id);
+            LaunchPlan::XrayProxyOnly {
+                bin: xr_bin,
+                cfg,
+                standby_ids: standby,
+            }
+        } else {
+            let sb_bin = singbox_bin.clone().ok_or_else(|| {
+                "Core binary (sing-box.exe) not found in runtime/core/. Run setup.ps1.".to_string()
+            })?;
+            let (mut config_json, mut standby_ids) = build_singbox_config_with_opts(
                 &active_pool,
                 profile_id,
                 &prefs,
@@ -330,19 +586,17 @@ impl SharedEngine {
                 clash_port,
                 &clash_secret,
                 want_tun,
-            )?,
-            CoreKind::Xray => {
-                let cfg = build_xray_config(&target, &prefs, mixed_port)?;
-                let (standby, _) = compute_standby_pool(&active_pool, profile_id);
-                (cfg, standby)
-            }
-        };
+                &singbox_ver,
+            )?;
 
-        if actual_kind == CoreKind::SingBox {
-            write_json_atomic(&self.paths.runtime_config_file, &config_json)?;
-            if let Err(first_err) =
-                validate_singbox_config(&bin_path, &self.paths.runtime_config_file).await
-            {
+            // Pre-validate sing-box configuration on a temporary file BEFORE tearing down active tunnel
+            let check_path = self
+                .paths
+                .data_dir
+                .join(format!("runtime-config.check-{}.json", std::process::id()));
+            write_json_atomic(&check_path, &config_json)?;
+            let first_check = validate_singbox_config(&sb_bin, &check_path).await;
+            if let Err(first_err) = first_check {
                 if !standby_ids.is_empty() {
                     push_log(
                         &self.logs,
@@ -350,12 +604,21 @@ impl SharedEngine {
                             "Standby pool config check failed ({first_err}); filtering invalid standby nodes..."
                         ),
                     );
-                    let mut valid_pool: Vec<crate::types::ServerProfile> =
-                        vec![target.clone()];
+                    let mut valid_pool: Vec<crate::types::ServerProfile> = vec![target.clone()];
+                    if let Some(ref b) = bridge_profile {
+                        if b.id != target.id {
+                            valid_pool.push(b.clone());
+                        }
+                    }
                     for sid in &standby_ids {
                         if let Some(cand) = profiles.iter().find(|p| p.id == *sid) {
-                            let test_slice = [target.clone(), cand.clone()];
-                            if let Ok((test_cfg, _)) = build_singbox_config(
+                            let mut test_slice = vec![target.clone(), cand.clone()];
+                            if let Some(ref b) = bridge_profile {
+                                if b.id != target.id && b.id != cand.id {
+                                    test_slice.push(b.clone());
+                                }
+                            }
+                            if let Ok((test_cfg, _)) = build_singbox_config_with_opts(
                                 &test_slice,
                                 profile_id,
                                 &prefs,
@@ -363,15 +626,12 @@ impl SharedEngine {
                                 clash_port,
                                 &clash_secret,
                                 want_tun,
+                                &singbox_ver,
                             ) {
-                                if write_json_atomic(&self.paths.runtime_config_file, &test_cfg)
-                                    .is_ok()
-                                    && validate_singbox_config(
-                                        &bin_path,
-                                        &self.paths.runtime_config_file,
-                                    )
-                                    .await
-                                    .is_ok()
+                                if write_json_atomic(&check_path, &test_cfg).is_ok()
+                                    && validate_singbox_config(&sb_bin, &check_path)
+                                        .await
+                                        .is_ok()
                                 {
                                     valid_pool.push(cand.clone());
                                 }
@@ -379,10 +639,9 @@ impl SharedEngine {
                         }
                     }
 
-                    // Keep only validated pool nodes (and exclude unvalidated others from pool)
                     let valid_ids: HashSet<i64> = valid_pool.iter().map(|p| p.id).collect();
                     active_pool.retain(|p| valid_ids.contains(&p.id));
-                    let (rebuilt_cfg, rebuilt_standby) = build_singbox_config(
+                    let (rebuilt_cfg, rebuilt_standby) = match build_singbox_config_with_opts(
                         &active_pool,
                         profile_id,
                         &prefs,
@@ -390,11 +649,20 @@ impl SharedEngine {
                         clash_port,
                         &clash_secret,
                         want_tun,
-                    )?;
-                    write_json_atomic(&self.paths.runtime_config_file, &rebuilt_cfg)?;
-                    if let Err(single_err) =
-                        validate_singbox_config(&bin_path, &self.paths.runtime_config_file).await
-                    {
+                        &singbox_ver,
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&check_path);
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = write_json_atomic(&check_path, &rebuilt_cfg) {
+                        let _ = std::fs::remove_file(&check_path);
+                        return Err(e);
+                    }
+                    if let Err(single_err) = validate_singbox_config(&sb_bin, &check_path).await {
+                        let _ = std::fs::remove_file(&check_path);
                         return Err(format!(
                             "Selected server '{}' has an invalid sing-box config: {single_err}",
                             target.name
@@ -403,59 +671,176 @@ impl SharedEngine {
                     config_json = rebuilt_cfg;
                     standby_ids = rebuilt_standby;
                 } else {
+                    let _ = std::fs::remove_file(&check_path);
                     return Err(format!(
                         "Selected server '{}' has an invalid sing-box config: {first_err}",
                         target.name
                     ));
                 }
             }
+            let _ = std::fs::remove_file(&check_path);
+
+            LaunchPlan::SingBoxOnly {
+                bin: sb_bin,
+                cfg: config_json,
+                standby_ids,
+            }
+        };
+
+        // Pre-validate TUN bridge sing-box config before stopping current tunnel
+        if let LaunchPlan::XrayTunBridge {
+            ref singbox_bin,
+            ref singbox_cfg,
+            ..
+        } = plan
+        {
+            let check_path = self
+                .paths
+                .data_dir
+                .join(format!("runtime-bridge.check-{}.json", std::process::id()));
+            write_json_atomic(&check_path, singbox_cfg)?;
+            let check_res = validate_singbox_config(singbox_bin, &check_path).await;
+            let _ = std::fs::remove_file(&check_path);
+            if let Err(e) = check_res {
+                return Err(format!("Xray-TUN bridge config error: {e}"));
+            }
         }
 
+        // Stop any existing tunnel cleanly now that the new config is verified
+        self.disconnect_locked().await?;
+
         let client = build_local_api_client();
-        let mut running = {
+        let use_helper_for_tun = want_tun && helper_running && !is_process_elevated();
+
+        let (mut running, final_standby_ids, report_kind) = {
             let mut attempt = 0u8;
             loop {
                 attempt += 1;
-                push_log(
-                    &self.logs,
-                    format!(
-                        "Starting {} for '{}' ({}:{}) mode={} mixed=127.0.0.1:{} clash=127.0.0.1:{}",
-                        actual_kind.as_str(),
-                        target.name,
-                        target.address,
-                        target.port,
-                        if want_tun { "tun" } else { "proxy" },
-                        mixed_port,
-                        clash_port
-                    ),
-                );
-
-                let start_res = spawn_core_process(
-                    actual_kind,
-                    &bin_path,
-                    &self.paths.runtime_config_file,
-                    &config_json,
-                    mixed_port,
-                    clash_port,
-                    clash_secret.clone(),
-                    Arc::clone(&self.logs),
-                );
-
-                let mut proc = match start_res {
-                    Ok(c) => c,
-                    Err(e) => return Err(e),
+                let res = match &plan {
+                    LaunchPlan::SingBoxOnly { bin, cfg, standby_ids } => {
+                        push_log(
+                            &self.logs,
+                            format!(
+                                "Starting sing-box{} for '{}' ({}:{}) mode={} mixed=127.0.0.1:{} clash=127.0.0.1:{}",
+                                if use_helper_for_tun { " [Helper]" } else { "" },
+                                target.name,
+                                target.address,
+                                target.port,
+                                if want_tun { "tun" } else { "proxy" },
+                                mixed_port,
+                                clash_port
+                            ),
+                        );
+                        let proc_res = if use_helper_for_tun {
+                            spawn_helper_managed_core(
+                                CoreKind::SingBox,
+                                bin,
+                                &self.paths.runtime_config_file,
+                                cfg,
+                                None,
+                                None,
+                                None,
+                                mixed_port,
+                                clash_port,
+                                clash_secret.clone(),
+                            )
+                        } else {
+                            spawn_core_process(
+                                CoreKind::SingBox,
+                                bin,
+                                &self.paths.runtime_config_file,
+                                cfg,
+                                mixed_port,
+                                clash_port,
+                                clash_secret.clone(),
+                                Arc::clone(&self.logs),
+                            )
+                        };
+                        (proc_res, standby_ids.clone(), CoreKind::SingBox)
+                    }
+                    LaunchPlan::XrayProxyOnly { bin, cfg, standby_ids } => {
+                        push_log(
+                            &self.logs,
+                            format!(
+                                "Starting xray for '{}' ({}:{}) mode=proxy mixed=127.0.0.1:{}",
+                                target.name, target.address, target.port, mixed_port
+                            ),
+                        );
+                        let proc_res = spawn_core_process(
+                            CoreKind::Xray,
+                            bin,
+                            &self.paths.runtime_config_file,
+                            cfg,
+                            mixed_port,
+                            0,
+                            String::new(),
+                            Arc::clone(&self.logs),
+                        );
+                        (proc_res, standby_ids.clone(), CoreKind::Xray)
+                    }
+                    LaunchPlan::XrayTunBridge {
+                        singbox_bin,
+                        singbox_cfg,
+                        xray_bin,
+                        xray_cfg,
+                        xray_socks_port,
+                        standby_ids,
+                    } => {
+                        push_log(
+                            &self.logs,
+                            format!(
+                                "Starting Xray+TUN bridge{} for '{}' ({}:{}) socks=127.0.0.1:{} mixed=127.0.0.1:{} clash=127.0.0.1:{}",
+                                if use_helper_for_tun { " [Helper]" } else { "" },
+                                target.name,
+                                target.address,
+                                target.port,
+                                xray_socks_port,
+                                mixed_port,
+                                clash_port
+                            ),
+                        );
+                        let proc_res = if use_helper_for_tun {
+                            spawn_helper_managed_core(
+                                CoreKind::SingBox,
+                                singbox_bin,
+                                &self.paths.runtime_config_file,
+                                singbox_cfg,
+                                Some(xray_bin),
+                                Some(&xray_bridge_cfg_path),
+                                Some(xray_cfg),
+                                mixed_port,
+                                clash_port,
+                                clash_secret.clone(),
+                            )
+                        } else {
+                            spawn_xray_tun_bridge_processes(
+                                singbox_bin,
+                                &self.paths.runtime_config_file,
+                                singbox_cfg,
+                                xray_bin,
+                                &xray_bridge_cfg_path,
+                                xray_cfg,
+                                mixed_port,
+                                clash_port,
+                                clash_secret.clone(),
+                                Arc::clone(&self.logs),
+                            )
+                        };
+                        (proc_res, standby_ids.clone(), CoreKind::SingBox)
+                    }
                 };
 
+                let mut proc = res.0?;
                 match wait_for_core_ready(&mut proc, &client, &self.logs, 7000).await {
-                    Ok(()) => break proc,
+                    Ok(()) => break (proc, res.1, res.2),
                     Err(e) => {
                         proc.stop().await;
                         if attempt == 1 && is_port_bind_error(&e) {
                             mixed_port = pick_free_port()?;
                             clash_port = pick_free_port()?;
-                            config_json = match actual_kind {
-                                CoreKind::SingBox => {
-                                    build_singbox_config(
+                            match &mut plan {
+                                LaunchPlan::SingBoxOnly { cfg, .. } => {
+                                    *cfg = build_singbox_config_with_opts(
                                         &active_pool,
                                         profile_id,
                                         &prefs,
@@ -463,11 +848,47 @@ impl SharedEngine {
                                         clash_port,
                                         &clash_secret,
                                         want_tun,
+                                        &singbox_ver,
                                     )?
-                                    .0
+                                    .0;
                                 }
-                                CoreKind::Xray => build_xray_config(&target, &prefs, mixed_port)?,
-                            };
+                                LaunchPlan::XrayProxyOnly { cfg, .. } => {
+                                    *cfg = build_xray_config_with_opts(
+                                        &target,
+                                        &prefs,
+                                        mixed_port,
+                                        None,
+                                        bridge_profile.as_ref(),
+                                        &xray_ver,
+                                    )?;
+                                }
+                                LaunchPlan::XrayTunBridge {
+                                    singbox_cfg,
+                                    xray_cfg,
+                                    xray_socks_port,
+                                    ..
+                                } => {
+                                    *xray_socks_port = pick_free_port()?;
+                                    *xray_cfg = build_xray_config_with_opts(
+                                        &target,
+                                        &prefs,
+                                        mixed_port,
+                                        Some(*xray_socks_port),
+                                        bridge_profile.as_ref(),
+                                        &xray_ver,
+                                    )?;
+                                    *singbox_cfg = build_xray_tun_bridge_singbox_config(
+                                        &target,
+                                        bridge_profile.as_ref(),
+                                        &prefs,
+                                        *xray_socks_port,
+                                        mixed_port,
+                                        clash_port,
+                                        &clash_secret,
+                                        &singbox_ver,
+                                    );
+                                }
+                            }
                             push_log(
                                 &self.logs,
                                 format!("Port bind conflict detected; retrying on {mixed_port}/{clash_port}"),
@@ -476,7 +897,7 @@ impl SharedEngine {
                         }
                         if want_tun {
                             return Err(format!(
-                                "TUN mode failed to start (Administrator privileges and wintun.dll required): {e}"
+                                "TUN mode failed to start (Administrator privileges or SutemiHelper + wintun.dll required): {e}"
                             ));
                         }
                         return Err(e);
@@ -486,7 +907,7 @@ impl SharedEngine {
         };
 
         let endpoint = running.proxy_endpoint();
-        let clash_ep = if actual_kind == CoreKind::SingBox {
+        let clash_ep = if report_kind == CoreKind::SingBox {
             format!("127.0.0.1:{clash_port}")
         } else {
             String::new()
@@ -496,6 +917,8 @@ impl SharedEngine {
         if !want_tun {
             if let Err(e) = enable_system_proxy(&self.paths.proxy_backup_file, &endpoint) {
                 running.stop().await;
+                restore_proxy_emergency_sync();
+                self.is_connected.store(false, Ordering::SeqCst);
                 return Err(format!("Failed to enable Windows System Proxy: {e}"));
             }
             sys_proxy_active = true;
@@ -520,13 +943,28 @@ impl SharedEngine {
             rt.status.tun_conflict = None;
             rt.status.degraded = None;
             rt.status.connected_since = Some(Utc::now().timestamp_millis());
-            rt.standby_ids = standby_ids;
+            rt.standby_ids = final_standby_ids;
             rt.system_proxy_active = sys_proxy_active;
             rt.proxy_endpoint = endpoint;
             rt.clash_api_endpoint = clash_ep;
         }
 
+        self.is_connected.store(true, Ordering::SeqCst);
+
+        if prefs.leak_guard.kill_switch_strict {
+            if let Err(e) = self.apply_wfp_killswitch(true).await {
+                push_log(&self.logs, format!("WFP Kill Switch skipped: {e}"));
+            } else {
+                push_log(&self.logs, "WFP Kill Switch engaged (sutemi-tun0 & core binaries locked)");
+            }
+        }
+
         Ok(())
+    }
+
+    pub async fn connect_inner(&self, profile_id: i64) -> Result<(), String> {
+        let _op = self.connect_op_lock.lock().await;
+        self.connect_locked(profile_id).await
     }
 }
 
@@ -579,7 +1017,10 @@ fn setup_tray(app: &AppHandle, engine: Arc<SharedEngine>) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
+    let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon.png"))
+        .ok()
+        .or_else(|| app.default_window_icon().cloned());
+    if let Some(icon) = tray_icon {
         builder = builder.icon(icon);
     }
 
@@ -589,7 +1030,17 @@ fn setup_tray(app: &AppHandle, engine: Arc<SharedEngine>) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Deadman Switch CLI recovery path (invoked by Windows RunOnce after crash/power-loss)
+    // 1. Windows Service entry point (`--helper-service`)
+    if std::env::args().any(|a| a == "--helper-service") {
+        std::process::exit(run_helper_service_dispatcher());
+    }
+
+    // 2. Elevated one-time Helper Service installer (`--install-helper`)
+    if std::env::args().any(|a| a == "--install-helper") {
+        std::process::exit(run_install_helper_elevated());
+    }
+
+    // 3. Deadman Switch CLI recovery path (invoked by Windows RunOnce after crash/power-loss)
     if std::env::args().any(|a| a == "--recover-proxy") {
         let paths = SutemiPaths::resolve(None);
         let _ = recover_stale_proxy_on_startup(&paths.proxy_backup_file);
@@ -598,7 +1049,6 @@ pub fn run() {
 
     let enable_tun_arg = std::env::args().any(|a| a == "--enable-tun");
     if enable_tun_arg {
-        // Give unelevated parent process a brief window to exit cleanly and release single-instance lock
         std::thread::sleep(std::time::Duration::from_millis(700));
     }
 
@@ -628,7 +1078,6 @@ pub fn run() {
             let resource_dir = app.path().resource_dir().ok();
             let paths = SutemiPaths::resolve(resource_dir);
 
-            // Heal any stale system proxy left behind by an unclean crash
             let recovered = recover_stale_proxy_on_startup(&paths.proxy_backup_file);
             let engine = Arc::new(SharedEngine::new(paths));
             if recovered {
@@ -645,7 +1094,7 @@ pub fn run() {
             let handle_init = app.handle().clone();
             let eng_init = Arc::clone(&engine);
             tauri::async_runtime::spawn(async move {
-                if enable_tun_arg && is_process_elevated() && eng_init.paths.has_wintun() {
+                if enable_tun_arg && (is_process_elevated() || query_helper_status().1) && eng_init.paths.has_wintun() {
                     {
                         let mut p = eng_init.persisted.lock().await;
                         p.preferences.mode = "tun".into();
@@ -662,14 +1111,8 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Keep Sutemi lightweight in system tray when user closes the main window while connected
                 if let Some(engine) = window.try_state::<Arc<SharedEngine>>() {
-                    let is_running = engine
-                        .runtime
-                        .try_lock()
-                        .map(|rt| rt.status.state == "running")
-                        .unwrap_or(false);
-                    if is_running {
+                    if engine.is_connected.load(Ordering::Relaxed) {
                         api.prevent_close();
                         let _ = window.hide();
                     }
@@ -701,6 +1144,12 @@ pub fn run() {
             commands::app_relaunch_elevated,
             commands::app_run_network_doctor,
             commands::app_apply_doctor_profile,
+            commands::app_optimize_cdn_ips,
+            commands::app_rollback_cdn,
+            commands::app_set_routing_mode,
+            commands::app_update_preferences,
+            commands::app_toggle_kill_switch,
+            commands::app_install_helper_service,
         ]);
 
     let app = builder
@@ -710,9 +1159,31 @@ pub fn run() {
     app.run(|app_handle, event| match event {
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {
             if let Some(engine) = app_handle.try_state::<Arc<SharedEngine>>() {
-                let eng = Arc::clone(engine.inner());
-                tauri::async_runtime::block_on(async move {
-                    let _ = eng.disconnect_inner().await;
+                engine.is_connected.store(false, Ordering::SeqCst);
+                if let Ok(mut wfp) = engine.wfp_guard.try_lock() {
+                    *wfp = None;
+                }
+                if let Ok(mut guard) = engine.core.try_lock() {
+                    if let Some(mut c) = guard.take() {
+                        if c.managed_via_helper {
+                            let _ = send_helper_command(HelperRequest::StopTun);
+                        }
+                        if let Some(mut bridge) = c.bridge_child.take() {
+                            let _ = bridge.start_kill();
+                        }
+                        if let Some(mut child) = c.child.take() {
+                            let _ = child.start_kill();
+                        }
+                    }
+                }
+            }
+            if query_helper_status().1 {
+                let _ = send_helper_command(HelperRequest::SetKillSwitch {
+                    enabled: false,
+                    allow_lan: true,
+                    singbox_path: None,
+                    xray_path: None,
+                    app_path: None,
                 });
             }
             restore_proxy_emergency_sync();

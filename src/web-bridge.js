@@ -84,11 +84,28 @@
       restartEngine: () => invokeCmd('app_restart_engine'),
       runNetworkDoctor: () => invokeCmd('app_run_network_doctor'),
       relaunchElevated: () => invokeCmd('app_relaunch_elevated'),
-      applyDoctorProfile: (strictTls = false, fixProxy = true) =>
+      applyDoctorProfile: (strictTls = false, fixProxy = true, dpiFragment = null, tunMtu = null) =>
         invokeCmd('app_apply_doctor_profile', {
           strictTls: Boolean(strictTls),
           fixProxy: Boolean(fixProxy),
+          dpiFragment: dpiFragment === null ? null : Boolean(dpiFragment),
+          tunMtu: tunMtu === null ? null : Number(tunMtu),
         }),
+      optimizeCdnIps: () => invokeCmd('app_optimize_cdn_ips'),
+      rollbackCdn: () => invokeCmd('app_rollback_cdn'),
+      setRoutingMode: (routingMode) => invokeCmd('app_set_routing_mode', { routingMode }),
+      updatePreferences: (opts = {}) =>
+        invokeCmd('app_update_preferences', {
+          routingMode: opts.routingMode ?? null,
+          multiplexEnabled: opts.multiplexEnabled ?? null,
+          relayBridgeProfileId: opts.relayBridgeProfileId ?? null,
+          clearRelayBridge: Boolean(opts.clearRelayBridge),
+          dpiBypassFragment: opts.dpiBypassFragment ?? null,
+          killSwitchStrict: opts.killSwitchStrict ?? null,
+          tunMtu: opts.tunMtu ?? null,
+        }),
+      toggleKillSwitch: (enabled) => invokeCmd('app_toggle_kill_switch', { enabled: Boolean(enabled) }),
+      installHelperService: () => invokeCmd('app_install_helper_service'),
       onStateChanged: (callback) => {
         stateListeners.add(callback);
         return () => stateListeners.delete(callback);
@@ -199,11 +216,25 @@
     restartEngine: () => api('/api/restart-engine', { method: 'POST' }),
     runNetworkDoctor: () => api('/api/network-doctor', { method: 'POST' }),
     relaunchElevated: () => api('/api/relaunch-elevated', { method: 'POST' }),
-    applyDoctorProfile: (strictTls = false, fixProxy = true) =>
+    applyDoctorProfile: (strictTls = false, fixProxy = true, dpiFragment = null, tunMtu = null) =>
       api('/api/apply-doctor-profile', {
         method: 'POST',
-        body: { strictTls: Boolean(strictTls), fixProxy: Boolean(fixProxy) },
+        body: {
+          strictTls: Boolean(strictTls),
+          fixProxy: Boolean(fixProxy),
+          dpiFragment: dpiFragment === null ? null : Boolean(dpiFragment),
+          tunMtu: tunMtu === null ? null : Number(tunMtu),
+        },
       }),
+    optimizeCdnIps: () => api('/api/optimize-cdn', { method: 'POST' }),
+    rollbackCdn: () => api('/api/rollback-cdn', { method: 'POST' }),
+    setRoutingMode: (routingMode) =>
+      api('/api/routing-mode', { method: 'POST', body: { routingMode } }),
+    updatePreferences: (opts = {}) =>
+      api('/api/preferences', { method: 'POST', body: opts }),
+    toggleKillSwitch: (enabled) =>
+      api('/api/kill-switch', { method: 'POST', body: { enabled: Boolean(enabled) } }),
+    installHelperService: () => api('/api/install-helper', { method: 'POST' }),
     onStateChanged: (callback) => {
       stateListeners.add(callback);
       return () => stateListeners.delete(callback);

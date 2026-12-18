@@ -1,10 +1,11 @@
+use crate::helper_service::{send_helper_command, HelperRequest};
 use crate::state::write_json_atomic;
 use crate::types::CoreKind;
 use chrono::Utc;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -98,12 +99,27 @@ impl JobGuard {
 }
 
 pub fn pick_free_port() -> Result<u16, String> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("Failed to allocate free loopback port: {e}"))?;
-    listener
-        .local_addr()
-        .map(|a| a.port())
-        .map_err(|e| format!("Failed to inspect loopback port: {e}"))
+    let mut last_err = String::new();
+    for _ in 0..24 {
+        match TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => match listener.local_addr() {
+                Ok(addr) => {
+                    let port = addr.port();
+                    if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                        return Ok(port);
+                    }
+                    last_err = format!("UDP port {port} already bound");
+                }
+                Err(e) => last_err = format!("Failed to inspect loopback port: {e}"),
+            },
+            Err(e) => last_err = format!("Failed to allocate free loopback port: {e}"),
+        }
+    }
+    Err(if last_err.is_empty() {
+        "Failed to allocate free TCP+UDP loopback port".into()
+    } else {
+        last_err
+    })
 }
 
 pub fn generate_session_secret() -> String {
@@ -125,6 +141,14 @@ pub fn build_local_api_client() -> Client {
     Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(6))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+pub fn build_local_stream_client() -> Client {
+    Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
         .build()
         .unwrap_or_else(|_| Client::new())
 }
@@ -217,8 +241,11 @@ pub fn is_port_bind_error(msg: &str) -> bool {
 
 pub struct RunningCore {
     pub kind: CoreKind,
-    pub child: Child,
+    pub child: Option<Child>,
     pub _job: Option<JobGuard>,
+    pub bridge_child: Option<Child>,
+    pub _bridge_job: Option<JobGuard>,
+    pub managed_via_helper: bool,
     pub mixed_port: u16,
     pub clash_port: u16,
     pub clash_secret: String,
@@ -228,6 +255,8 @@ pub struct RunningCore {
     pub last_sample_at: Instant,
     pub stdout_task: Option<tauri::async_runtime::JoinHandle<()>>,
     pub stderr_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub bridge_stdout_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub bridge_stderr_task: Option<tauri::async_runtime::JoinHandle<()>>,
     pub process_lines: Arc<Mutex<Vec<String>>>,
 }
 
@@ -241,14 +270,33 @@ impl RunningCore {
     }
 
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        if self.managed_via_helper {
+            return send_helper_command(HelperRequest::QueryStatus)
+                .map(|r| r.ok && r.tun_running)
+                .unwrap_or(false);
+        }
+        let main_alive = self
+            .child
+            .as_mut()
+            .map(|c| matches!(c.try_wait(), Ok(None)))
+            .unwrap_or(false);
+        let bridge_alive = self
+            .bridge_child
+            .as_mut()
+            .map(|b| matches!(b.try_wait(), Ok(None)))
+            .unwrap_or(true);
+        main_alive && bridge_alive
     }
 
     pub fn last_exit_detail(&mut self) -> String {
-        let code_info = match self.child.try_wait() {
-            Ok(Some(status)) => format!("exit {status}"),
-            Ok(None) => "unexpected exit".to_string(),
-            Err(e) => format!("wait error: {e}"),
+        if self.managed_via_helper {
+            return "helper-managed TUN core exited".to_string();
+        }
+        let code_info = match self.child.as_mut().map(|c| c.try_wait()) {
+            Some(Ok(Some(status))) => format!("exit {status}"),
+            Some(Ok(None)) => "unexpected exit".to_string(),
+            Some(Err(e)) => format!("wait error: {e}"),
+            None => "no child handle".to_string(),
         };
         if let Ok(lines) = self.process_lines.lock() {
             if let Some(detail) = lines
@@ -267,11 +315,20 @@ impl RunningCore {
     }
 
     pub async fn flush_logs(&mut self) {
-        if let Some(h) = self.stderr_task.take() {
-            let _ = tokio::time::timeout(Duration::from_millis(400), h).await;
-        }
-        if let Some(h) = self.stdout_task.take() {
-            let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
+        for slot in [
+            self.stderr_task.take(),
+            self.stdout_task.take(),
+            self.bridge_stderr_task.take(),
+            self.bridge_stdout_task.take(),
+        ] {
+            if let Some(mut h) = slot {
+                if tokio::time::timeout(Duration::from_millis(300), &mut h)
+                    .await
+                    .is_err()
+                {
+                    h.abort();
+                }
+            }
         }
     }
 
@@ -280,8 +337,19 @@ impl RunningCore {
     }
 
     pub async fn stop(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        if self.managed_via_helper {
+            let _ = send_helper_command(HelperRequest::StopTun);
+        }
+        if let Some(mut bridge) = self.bridge_child.take() {
+            let _ = bridge.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), bridge.wait()).await;
+        }
+        self._bridge_job = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+        self._job = None;
         self.flush_logs().await;
     }
 }
@@ -306,21 +374,25 @@ fn push_proc_line(buf: &Arc<Mutex<Vec<String>>>, line: &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_core_process(
+fn spawn_raw_child(
     kind: CoreKind,
     bin_path: &Path,
     config_path: &Path,
     config_json: &Value,
-    mixed_port: u16,
-    clash_port: u16,
-    clash_secret: String,
-    logs: Arc<Mutex<VecDeque<String>>>,
-) -> Result<RunningCore, String> {
+    logs: &Arc<Mutex<VecDeque<String>>>,
+    process_lines: &Arc<Mutex<Vec<String>>>,
+) -> Result<(Child, Option<JobGuard>, Option<tauri::async_runtime::JoinHandle<()>>, Option<tauri::async_runtime::JoinHandle<()>>), String> {
     write_json_atomic(config_path, config_json)?;
 
     let mut cmd = Command::new(bin_path);
-    cmd.arg("run").arg("-c").arg(config_path);
+    match kind {
+        CoreKind::SingBox => {
+            cmd.arg("run").arg("-c").arg(config_path);
+        }
+        CoreKind::Xray => {
+            cmd.arg("run").arg("-config").arg(config_path);
+        }
+    }
 
     if let Some(parent) = bin_path.parent() {
         cmd.current_dir(parent);
@@ -341,11 +413,10 @@ pub fn spawn_core_process(
         .map_err(|e| format!("Failed to start {} at {}: {e}", kind.as_str(), bin_path.display()))?;
 
     let job = child.id().and_then(JobGuard::create_and_assign);
-    let process_lines = Arc::new(Mutex::new(Vec::with_capacity(32)));
 
     let stdout_task = child.stdout.take().map(|stdout| {
-        let log_sink = Arc::clone(&logs);
-        let proc_sink = Arc::clone(&process_lines);
+        let log_sink = Arc::clone(logs);
+        let proc_sink = Arc::clone(process_lines);
         let prefix = kind.as_str().to_string();
         tauri::async_runtime::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
@@ -361,8 +432,8 @@ pub fn spawn_core_process(
     });
 
     let stderr_task = child.stderr.take().map(|stderr| {
-        let log_sink = Arc::clone(&logs);
-        let proc_sink = Arc::clone(&process_lines);
+        let log_sink = Arc::clone(logs);
+        let proc_sink = Arc::clone(process_lines);
         let prefix = kind.as_str().to_string();
         tauri::async_runtime::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
@@ -377,10 +448,31 @@ pub fn spawn_core_process(
         })
     });
 
+    Ok((child, job, stdout_task, stderr_task))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_core_process(
+    kind: CoreKind,
+    bin_path: &Path,
+    config_path: &Path,
+    config_json: &Value,
+    mixed_port: u16,
+    clash_port: u16,
+    clash_secret: String,
+    logs: Arc<Mutex<VecDeque<String>>>,
+) -> Result<RunningCore, String> {
+    let process_lines = Arc::new(Mutex::new(Vec::with_capacity(32)));
+    let (child, job, stdout_task, stderr_task) =
+        spawn_raw_child(kind, bin_path, config_path, config_json, &logs, &process_lines)?;
+
     Ok(RunningCore {
         kind,
-        child,
+        child: Some(child),
         _job: job,
+        bridge_child: None,
+        _bridge_job: None,
+        managed_via_helper: false,
         mixed_port,
         clash_port,
         clash_secret,
@@ -390,7 +482,125 @@ pub fn spawn_core_process(
         last_sample_at: Instant::now(),
         stdout_task,
         stderr_task,
+        bridge_stdout_task: None,
+        bridge_stderr_task: None,
         process_lines,
+    })
+}
+
+/// Spawns Xray upstream bridge first (`socks-in`) followed by sing-box (`tun-in` -> `xray-bridge`)
+/// so XHTTP / TLS-fragment Xray profiles operate natively across full Windows TUN mode.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_xray_tun_bridge_processes(
+    singbox_bin: &Path,
+    singbox_cfg_path: &Path,
+    singbox_cfg: &Value,
+    xray_bin: &Path,
+    xray_cfg_path: &Path,
+    xray_cfg: &Value,
+    mixed_port: u16,
+    clash_port: u16,
+    clash_secret: String,
+    logs: Arc<Mutex<VecDeque<String>>>,
+) -> Result<RunningCore, String> {
+    let process_lines = Arc::new(Mutex::new(Vec::with_capacity(48)));
+    let (bridge_child, bridge_job, b_out, b_err) = spawn_raw_child(
+        CoreKind::Xray,
+        xray_bin,
+        xray_cfg_path,
+        xray_cfg,
+        &logs,
+        &process_lines,
+    )?;
+
+    let (child, job, s_out, s_err) = match spawn_raw_child(
+        CoreKind::SingBox,
+        singbox_bin,
+        singbox_cfg_path,
+        singbox_cfg,
+        &logs,
+        &process_lines,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            let mut b = bridge_child;
+            let _ = b.start_kill();
+            return Err(e);
+        }
+    };
+
+    Ok(RunningCore {
+        kind: CoreKind::SingBox,
+        child: Some(child),
+        _job: job,
+        bridge_child: Some(bridge_child),
+        _bridge_job: bridge_job,
+        managed_via_helper: false,
+        mixed_port,
+        clash_port,
+        clash_secret,
+        started_at: Instant::now(),
+        last_total_down: 0,
+        last_total_up: 0,
+        last_sample_at: Instant::now(),
+        stdout_task: s_out,
+        stderr_task: s_err,
+        bridge_stdout_task: b_out,
+        bridge_stderr_task: b_err,
+        process_lines,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_helper_managed_core(
+    kind: CoreKind,
+    bin_path: &Path,
+    config_path: &Path,
+    config_json: &Value,
+    bridge_bin_path: Option<&Path>,
+    bridge_config_path: Option<&Path>,
+    bridge_config_json: Option<&Value>,
+    mixed_port: u16,
+    clash_port: u16,
+    clash_secret: String,
+) -> Result<RunningCore, String> {
+    write_json_atomic(config_path, config_json)?;
+    if let (Some(bp), Some(bj)) = (bridge_config_path, bridge_config_json) {
+        write_json_atomic(bp, bj)?;
+    }
+
+    let resp = send_helper_command(HelperRequest::StartTun {
+        core_kind: kind,
+        bin_path: bin_path.display().to_string(),
+        config_path: config_path.display().to_string(),
+        bridge_bin_path: bridge_bin_path.map(|p| p.display().to_string()),
+        bridge_config_path: bridge_config_path.map(|p| p.display().to_string()),
+    })?;
+    if !resp.ok {
+        return Err(resp
+            .error
+            .unwrap_or_else(|| "SutemiHelper failed to start TUN core".into()));
+    }
+
+    Ok(RunningCore {
+        kind,
+        child: None,
+        _job: None,
+        bridge_child: None,
+        _bridge_job: None,
+        managed_via_helper: true,
+        mixed_port,
+        clash_port,
+        clash_secret,
+        started_at: Instant::now(),
+        last_total_down: 0,
+        last_total_up: 0,
+        last_sample_at: Instant::now(),
+        stdout_task: None,
+        stderr_task: None,
+        bridge_stdout_task: None,
+        bridge_stderr_task: None,
+        process_lines: Arc::new(Mutex::new(Vec::new())),
     })
 }
 
@@ -554,54 +764,44 @@ pub async fn clash_test_delay(
     Ok(delay)
 }
 
-pub struct TrafficSnapshot {
-    pub download_total: u64,
-    pub upload_total: u64,
-    pub active_connections: usize,
+pub async fn clash_close_all_connections(client: &Client, clash_port: u16, secret: &str) {
+    let url = format!("http://127.0.0.1:{clash_port}/connections");
+    let _ = client
+        .delete(&url)
+        .header("Authorization", format!("Bearer {secret}"))
+        .timeout(Duration::from_millis(1500))
+        .send()
+        .await;
 }
 
-pub async fn clash_fetch_traffic(
+pub async fn clash_open_traffic_stream(
     client: &Client,
     clash_port: u16,
     secret: &str,
-) -> Result<TrafficSnapshot, String> {
-    let url = format!("http://127.0.0.1:{clash_port}/connections");
+) -> Result<reqwest::Response, String> {
+    let url = format!("http://127.0.0.1:{clash_port}/traffic");
     let resp = client
         .get(&url)
         .header("Authorization", format!("Bearer {secret}"))
-        .timeout(Duration::from_secs(2))
         .send()
         .await
-        .map_err(|e| format!("Clash API /connections error: {e}"))?;
+        .map_err(|e| format!("Clash API /traffic stream error: {e}"))?;
 
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(format!("Clash API /traffic HTTP {}", resp.status()));
     }
+    Ok(resp)
+}
 
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid /connections JSON: {e}"))?;
-
-    let download_total = body
-        .get("downloadTotal")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let upload_total = body
-        .get("uploadTotal")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let active_connections = body
-        .get("connections")
-        .and_then(|c| c.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-
-    Ok(TrafficSnapshot {
-        download_total,
-        upload_total,
-        active_connections,
-    })
+pub fn parse_traffic_chunk_line(line: &str) -> Option<(u64, u64)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body: Value = serde_json::from_str(trimmed).ok()?;
+    let up = body.get("up").and_then(|v| v.as_u64()).unwrap_or(0);
+    let down = body.get("down").and_then(|v| v.as_u64()).unwrap_or(0);
+    Some((up, down))
 }
 
 fn url_encode_segment(input: &str) -> String {

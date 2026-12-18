@@ -3,7 +3,6 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none';">
   <title>Sutemi</title>
   <link rel="icon" type="image/png" href="assets/images/sutemi_icon.png">
   <link rel="apple-touch-icon" href="assets/images/sutemi_icon.png">
@@ -81,11 +80,11 @@
           <strong id="pingValue">&mdash; <small>ms</small></strong>
         </div>
         <div>
-          <span class="mini-label">&darr; DOWN</span>
+          <span class="mini-label label-with-icon"><svg class="mini-arrow-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg> DOWN</span>
           <strong id="downValue">0 <small>KB/s</small></strong>
         </div>
         <div>
-          <span class="mini-label">&uarr; UP</span>
+          <span class="mini-label label-with-icon"><svg class="mini-arrow-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg> UP</span>
           <strong id="upValue">0 <small>KB/s</small></strong>
         </div>
       </div>
@@ -96,11 +95,11 @@
       <div class="mode-title">CONNECTION MODE</div>
       <div class="mode-switch">
         <button class="mode active" data-mode="proxy" type="button">
-          <span>&#9672;</span>
+          <span class="mode-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 22 12 12 22 2 12 12 2"/><circle cx="12" cy="12" r="3"/></svg></span>
           <span class="mode-label">System Proxy (no admin)</span>
         </button>
         <button class="mode" data-mode="tun" type="button">
-          <span>&#9678;</span>
+          <span class="mode-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg></span>
           <span class="mode-label">TUN Mode (entire PC)</span>
         </button>
       </div>
@@ -141,7 +140,7 @@
         <div class="overline">PERSONAL PROFILES &amp; SUBSCRIPTIONS</div>
         <h2>Servers</h2>
       </div>
-      <button class="icon-btn" id="closeServersBtn" type="button" aria-label="Close">&times;</button>
+      <button class="icon-btn" id="closeServersBtn" type="button" aria-label="Close"><svg class="close-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
 
     <div class="import-bar">
@@ -151,14 +150,16 @@
     </div>
 
     <div class="modal-actions">
-      <button class="primary-btn" id="connectFastestBtn" type="button" title="Test top servers in parallel and connect to the fastest live exit">&#9654; Connect fastest</button>
+      <button class="primary-btn inline-ico-btn" id="connectFastestBtn" type="button" title="Test top servers in parallel and connect to the fastest live exit"><svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>Connect fastest</span></button>
       <button class="soft-btn ping-all-btn" id="pingBtn" type="button">
         <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/>
         </svg>
         <span id="pingBtnLabel">Ping all</span>
       </button>
-      <button class="soft-btn" id="speedTestBtn" type="button" title="Measure real exit IP, verified country, and Mbps on selected (or top 12) servers">&#9881; Speed &amp; IP</button>
+      <button class="soft-btn inline-ico-btn" id="speedTestBtn" type="button" title="Measure real exit IP, verified country, and Mbps on selected (or top 12) servers"><svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg><span>Speed &amp; IP</span></button>
+      <button class="soft-btn inline-ico-btn" id="accelerateCdnBtn" type="button" title="Benchmark Cloudflare &amp; Fastly Anycast IPs and route CDN nodes via the fastest edge"><svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span>Accelerate CDN</span></button>
+      <button class="soft-btn small" id="rollbackCdnBtn" type="button" hidden title="Restore original host addresses on CDN-accelerated profiles">Restore CDN</button>
       <button class="soft-btn" id="toggleBuiltinBtn" type="button">Server Pools</button>
     </div>
 
@@ -229,7 +230,7 @@
         <div class="overline">NETWORK DIAGNOSTICS</div>
         <h2>Network Doctor</h2>
       </div>
-      <button class="icon-btn" id="closeDoctorBtn" type="button" aria-label="Close">&times;</button>
+      <button class="icon-btn" id="closeDoctorBtn" type="button" aria-label="Close"><svg class="close-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
 
     <div class="doctor-summary-card" id="doctorSummaryCard">
@@ -259,7 +260,7 @@
         <div class="overline">CORE &amp; DIAGNOSTICS</div>
         <h2>Settings</h2>
       </div>
-      <button class="icon-btn" id="closeSettingsBtn" type="button" aria-label="Close">&times;</button>
+      <button class="icon-btn" id="closeSettingsBtn" type="button" aria-label="Close"><svg class="close-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
 
     <div class="settings-grid">
@@ -301,8 +302,62 @@
 
       <div class="setting-row">
         <div>
+          <strong>Routing Mode</strong>
+          <span>Global tunnel, Smart LAN/RU Bypass, or AI-Only split tunneling</span>
+        </div>
+        <div class="core-switch" id="routingModeSeg">
+          <button class="soft-btn small active" data-routing="global" type="button">Global</button>
+          <button class="soft-btn small" data-routing="smart_bypass" type="button">Smart Bypass</button>
+          <button class="soft-btn small" data-routing="ai_only" type="button">AI-Only</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div>
+          <strong>Relay Bridge (Double-Hop)</strong>
+          <span>Chain outbound traffic through a local entry bridge node</span>
+        </div>
+        <select class="setting-select" id="relayBridgeSelect" aria-label="Relay Bridge">
+          <option value="">None (Direct)</option>
+        </select>
+      </div>
+
+      <div class="setting-row">
+        <div>
+          <strong>DPI Bypass, Mux &amp; Kill Switch</strong>
+          <span>TLS ClientHello fragmentation, h2mux pooling &amp; WFP firewall lock</span>
+        </div>
+        <div class="leak-toggles leak-toggles-wrap">
+          <label class="smart-toggle" title="Fragment TLS ClientHello to bypass ISP SNI inspection (uses Xray bridge if sing-box &lt; 1.12)">
+            <input type="checkbox" id="dpiFragmentToggle" class="row-check">
+            <span>TLS Fragment</span>
+          </label>
+          <label class="smart-toggle" title="Enable h2mux TCP multiplexing on compatible profiles (auto-skipped on Vision/HY2/TUIC)">
+            <input type="checkbox" id="multiplexToggle" class="row-check">
+            <span>Mux</span>
+          </label>
+          <label class="smart-toggle" title="Enable dynamic Win32 WFP Kill Switch blocking all non-tunnel outbound traffic">
+            <input type="checkbox" id="killSwitchToggle" class="row-check">
+            <span>WFP Kill Switch</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div>
+          <strong>TUN Helper Service</strong>
+          <span id="helperServiceDesc">Install once to use TUN &amp; WFP without UAC prompts</span>
+        </div>
+        <div class="core-switch">
+          <span class="pill-tag" id="helperServiceBadge">OFF</span>
+          <button class="soft-btn small" id="installHelperBtn" type="button">Install Helper</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div>
           <strong>Network Doctor</strong>
-          <span>Check DNS, UDP/QUIC, TLS DPI &amp; repair stuck Windows proxy</span>
+          <span>Check DNS, UDP/QUIC, Path MTU, TLS DPI &amp; repair Windows proxy</span>
         </div>
         <button class="soft-btn small" id="openDoctorBtn" type="button">Run Network Doctor</button>
       </div>

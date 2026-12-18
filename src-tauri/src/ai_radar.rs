@@ -49,6 +49,7 @@ fn build_proxied_client(proxy_url: &str, timeout_secs: u64) -> Result<Client, St
 async fn fetch_cf_trace(client: &Client) -> Option<ExitIpInfo> {
     let resp = client
         .get("https://www.cloudflare.com/cdn-cgi/trace")
+        .timeout(Duration::from_secs(4))
         .send()
         .await
         .ok()?;
@@ -79,7 +80,12 @@ async fn fetch_cf_trace(client: &Client) -> Option<ExitIpInfo> {
 }
 
 async fn fetch_ipwho(client: &Client) -> Option<ExitIpInfo> {
-    let resp = client.get("https://ipwho.is/").send().await.ok()?;
+    let resp = client
+        .get("https://ipwho.is/")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -125,7 +131,12 @@ async fn fetch_ipwho(client: &Client) -> Option<ExitIpInfo> {
 }
 
 async fn fetch_ipapi(client: &Client) -> Option<ExitIpInfo> {
-    let resp = client.get("https://ipapi.co/json/").send().await.ok()?;
+    let resp = client
+        .get("https://ipapi.co/json/")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -156,14 +167,11 @@ async fn fetch_ipapi(client: &Client) -> Option<ExitIpInfo> {
     })
 }
 
-pub async fn fetch_exit_ip_info(proxy_url: &str) -> Option<ExitIpInfo> {
-    let cf_client = build_proxied_client(proxy_url, 4).ok()?;
-    let geo_client = build_proxied_client(proxy_url, 4).ok()?;
-
+pub async fn fetch_exit_ip_info_with_client(client: &Client) -> Option<ExitIpInfo> {
     let (cf_res, who_res, api_res) = tokio::join!(
-        fetch_cf_trace(&cf_client),
-        fetch_ipwho(&geo_client),
-        fetch_ipapi(&geo_client)
+        fetch_cf_trace(client),
+        fetch_ipwho(client),
+        fetch_ipapi(client)
     );
 
     let rich = who_res.or(api_res);
@@ -181,6 +189,11 @@ pub async fn fetch_exit_ip_info(proxy_url: &str) -> Option<ExitIpInfo> {
         (None, Some(cf)) => Some(cf),
         (None, None) => None,
     }
+}
+
+pub async fn fetch_exit_ip_info(proxy_url: &str) -> Option<ExitIpInfo> {
+    let client = build_proxied_client(proxy_url, 4).ok()?;
+    fetch_exit_ip_info_with_client(&client).await
 }
 
 async fn probe_ai_endpoint(
@@ -467,11 +480,10 @@ pub fn classify_ai_report_status(services: &[AiServiceCheck]) -> (u8, AiStatus, 
     (ok_count, ai_status, quarantined)
 }
 
-pub async fn measure_tunnel_speed(
-    proxy_url: &str,
+pub async fn measure_tunnel_speed_with_client(
+    client: &Client,
     sample_bytes: usize,
 ) -> Result<SpeedMeasureResult, String> {
-    let client = build_proxied_client(proxy_url, 12)?;
     let endpoints = [
         (
             "Cloudflare",
@@ -485,19 +497,21 @@ pub async fn measure_tunnel_speed(
 
     for (label, url) in endpoints {
         let started = Instant::now();
-        if let Ok(resp) = client.get(&url).send().await {
+        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(12)).send().await {
             if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    let len = bytes.len() as u64;
-                    let ms = started.elapsed().as_millis().max(1) as u64;
-                    if len >= 64_000 {
-                        let mbps = (len as f64 * 8.0) / (ms as f64 / 1000.0) / 1_000_000.0;
-                        return Ok(SpeedMeasureResult {
-                            download_mbps: (mbps * 10.0).round() / 10.0,
-                            bytes: len,
-                            elapsed_ms: ms,
-                            source: label.into(),
-                        });
+                if let Ok(bytes) = tokio::time::timeout(Duration::from_secs(12), resp.bytes()).await {
+                    if let Ok(bytes) = bytes {
+                        let len = bytes.len() as u64;
+                        let ms = started.elapsed().as_millis().max(1) as u64;
+                        if len >= 64_000 {
+                            let mbps = (len as f64 * 8.0) / (ms as f64 / 1000.0) / 1_000_000.0;
+                            return Ok(SpeedMeasureResult {
+                                download_mbps: (mbps * 10.0).round() / 10.0,
+                                bytes: len,
+                                elapsed_ms: ms,
+                                source: label.into(),
+                            });
+                        }
                     }
                 }
             }
@@ -505,6 +519,14 @@ pub async fn measure_tunnel_speed(
     }
 
     Err("Speed test endpoints unreachable through active tunnel".into())
+}
+
+pub async fn measure_tunnel_speed(
+    proxy_url: &str,
+    sample_bytes: usize,
+) -> Result<SpeedMeasureResult, String> {
+    let client = build_proxied_client(proxy_url, 12)?;
+    measure_tunnel_speed_with_client(&client, sample_bytes).await
 }
 
 pub async fn run_ai_trust_radar(
@@ -517,11 +539,11 @@ pub async fn run_ai_trust_radar(
         return Err("AI check cancelled".into());
     }
 
-    let client = build_proxied_client(proxy_url, 8)?;
+    let client = build_proxied_client(proxy_url, 12)?;
 
     let ip_info = tokio::select! {
         _ = cancel.cancelled() => return Err("AI check cancelled".into()),
-        res = fetch_exit_ip_info(proxy_url) => res,
+        res = fetch_exit_ip_info_with_client(&client) => res,
     }
     .unwrap_or(ExitIpInfo {
         ip: String::new(),
@@ -551,7 +573,7 @@ pub async fn run_ai_trust_radar(
     let download_mbps = if with_speed {
         tokio::select! {
             _ = cancel.cancelled() => return Err("AI check cancelled".into()),
-            spd = measure_tunnel_speed(proxy_url, 4_000_000) => {
+            spd = measure_tunnel_speed_with_client(&client, 4_000_000) => {
                 spd.ok().map(|r| r.download_mbps)
             }
         }

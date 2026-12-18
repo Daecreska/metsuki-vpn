@@ -329,6 +329,7 @@ body {
   align-items: center;
   justify-content: center;
   position: relative;
+  contain: layout style;
 }
 
 .btn-stage {
@@ -715,6 +716,18 @@ body {
   color: #8890a6;
 }
 
+.label-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.mini-arrow-svg {
+  width: 9px;
+  height: 9px;
+  flex-shrink: 0;
+}
+
 .server-copy strong {
   font-size: 13px;
   font-weight: 650;
@@ -833,6 +846,18 @@ body {
 
 .mode > span:first-child {
   color: #d6e4ff;
+}
+
+.mode-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mode-ico svg {
+  width: 13px;
+  height: 13px;
+  display: block;
 }
 
 .mode.active {
@@ -1049,6 +1074,21 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   animation-play-state: paused;
 }
 
+body.app-hidden .orb,
+body.app-hidden .spin-ring,
+body.app-hidden .connect-btn,
+body.app-hidden .connect-btn::before,
+body.app-hidden .connect-btn::after,
+body.app-hidden .scan-spinner,
+body.app-hidden .mini-spinner,
+body.app-hidden .scan-shimmer,
+body.app-hidden .ping-all-btn.scanning .btn-icon,
+body.app-hidden .mini-ping-btn.spinning svg,
+body.app-hidden .ping-one-btn.spinning svg,
+body.app-hidden .profile-row.scan-active {
+  animation-play-state: paused !important;
+}
+
 @keyframes fade {
   from { opacity: 0; }
   to { opacity: 1; }
@@ -1060,6 +1100,7 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  contain: layout style paint;
   background: linear-gradient(155deg, rgba(24, 28, 40, 0.96), rgba(14, 16, 24, 0.98));
   border: 1px solid rgba(255, 255, 255, 0.20);
   border-radius: 24px;
@@ -1095,6 +1136,24 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+
+.close-svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+
+.inline-ico-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.inline-ico-btn .btn-icon {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
 }
 
 .import-bar {
@@ -1257,7 +1316,6 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   border-radius: 16px;
   border: 1px solid rgba(255, 255, 255, 0.18);
   background: rgba(255, 255, 255, 0.04);
-  backdrop-filter: blur(14px);
   flex-shrink: 0;
 }
 
@@ -1343,7 +1401,6 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.24);
   background: linear-gradient(145deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.04));
-  backdrop-filter: blur(14px);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 8px 24px rgba(0, 0, 0, 0.25);
   flex-shrink: 0;
 }
@@ -1557,6 +1614,7 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   cursor: pointer;
   transition: background 0.15s, border-color 0.2s, opacity 0.2s;
   overflow: hidden;
+  contain: layout style paint;
   flex-shrink: 0;
   overflow-anchor: none;
 }
@@ -1749,6 +1807,15 @@ body:has(.modal-backdrop.open) .connect-btn::after {
 .delete-btn {
   color: #ffd3da;
   padding: 6px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.delete-btn svg {
+  width: 11px;
+  height: 11px;
+  display: block;
 }
 
 .empty {
@@ -2119,4 +2186,55 @@ body:has(.modal-backdrop.open) .connect-btn::after {
   .setting-row {
     padding: 9px 12px;
   }
-}
+}
+
+.settings-grid {
+  max-height: 318px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.settings-grid::-webkit-scrollbar {
+  width: 6px;
+}
+
+.settings-grid::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 99px;
+}
+
+.settings-grid::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 99px;
+}
+
+.setting-select {
+  max-width: 215px;
+  min-width: 140px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(16, 20, 30, 0.92);
+  color: #f4f7ff;
+  font-size: 10px;
+  font-family: inherit;
+  outline: none;
+  cursor: pointer;
+}
+
+.setting-select:focus {
+  border-color: rgba(158, 245, 232, 0.7);
+}
+
+.setting-select:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.leak-toggles-wrap {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px 10px;
+}
+

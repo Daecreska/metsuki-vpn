@@ -78,6 +78,14 @@ pub struct ServerProfile {
     pub quarantined: bool,
     #[serde(default)]
     pub added_at: i64,
+    #[serde(default)]
+    pub original_address: String,
+    #[serde(default)]
+    pub up_mbps: Option<u32>,
+    #[serde(default)]
+    pub down_mbps: Option<u32>,
+    #[serde(default)]
+    pub requires_xray: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +132,12 @@ pub struct LeakGuardConfig {
     pub block_ads_trackers: bool,
     #[serde(default)]
     pub kill_switch_strict: bool,
+    #[serde(default)]
+    pub dpi_bypass_fragment: bool,
+    #[serde(default = "default_fragment_length")]
+    pub fragment_length: String,
+    #[serde(default = "default_fragment_interval")]
+    pub fragment_interval: String,
 }
 
 fn default_true() -> bool {
@@ -134,6 +148,14 @@ fn default_doh_url() -> String {
     "https://1.1.1.1/dns-query".to_string()
 }
 
+fn default_fragment_length() -> String {
+    "100-200".to_string()
+}
+
+fn default_fragment_interval() -> String {
+    "10-20".to_string()
+}
+
 impl Default for LeakGuardConfig {
     fn default() -> Self {
         Self {
@@ -142,6 +164,9 @@ impl Default for LeakGuardConfig {
             block_ipv6: true,
             block_ads_trackers: true,
             kill_switch_strict: false,
+            dpi_bypass_fragment: false,
+            fragment_length: default_fragment_length(),
+            fragment_interval: default_fragment_interval(),
         }
     }
 }
@@ -161,10 +186,30 @@ pub struct AppPreferences {
     pub strict_tls_default: bool,
     #[serde(default)]
     pub leak_guard: LeakGuardConfig,
+    #[serde(default = "default_routing_mode")]
+    pub routing_mode: String,
+    #[serde(default)]
+    pub multiplex_enabled: bool,
+    #[serde(default)]
+    pub relay_bridge_profile_id: Option<i64>,
+    #[serde(default)]
+    pub tun_mtu: Option<u16>,
 }
 
 fn default_mode() -> String {
     "proxy".to_string()
+}
+
+fn default_routing_mode() -> String {
+    "global".to_string()
+}
+
+pub fn normalize_routing_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "smart_bypass" | "smart-bypass" | "bypass" => "smart_bypass".to_string(),
+        "ai_only" | "ai-only" | "ai" => "ai_only".to_string(),
+        _ => "global".to_string(),
+    }
 }
 
 impl Default for AppPreferences {
@@ -176,6 +221,10 @@ impl Default for AppPreferences {
             smart_filter_default: true,
             strict_tls_default: false,
             leak_guard: LeakGuardConfig::default(),
+            routing_mode: default_routing_mode(),
+            multiplex_enabled: false,
+            relay_bridge_profile_id: None,
+            tun_mtu: None,
         }
     }
 }
@@ -261,6 +310,14 @@ pub struct EngineMeta {
     pub is_preview: bool,
     #[serde(default)]
     pub is_admin: bool,
+    #[serde(default)]
+    pub helper_service_installed: bool,
+    #[serde(default)]
+    pub helper_service_running: bool,
+    #[serde(default)]
+    pub wfp_killswitch_active: bool,
+    #[serde(default)]
+    pub xray_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -400,6 +457,10 @@ pub struct NetworkDoctorReport {
     pub recommended_core: CoreKind,
     pub recommended_actions: Vec<String>,
     pub stuck_proxy_detected: bool,
+    #[serde(default)]
+    pub recommended_dpi_fragment: bool,
+    #[serde(default)]
+    pub recommended_tun_mtu: Option<u16>,
     pub checks: Vec<DoctorCheckItem>,
 }
 
