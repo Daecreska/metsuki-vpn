@@ -152,7 +152,7 @@ mod win_net {
         let poll_stop = Arc::clone(&stop_flag);
         let poll_tx = Arc::clone(&debounce_in);
         tauri::async_runtime::spawn(async move {
-            let mut last_pair = tokio::task::spawn_blocking(query_best_if_pair)
+            let mut last_pair = tauri::async_runtime::spawn_blocking(query_best_if_pair)
                 .await
                 .unwrap_or((None, None));
             while !poll_stop.load(Ordering::Acquire) {
@@ -160,7 +160,7 @@ mod win_net {
                 if poll_stop.load(Ordering::Acquire) {
                     break;
                 }
-                let next_pair = tokio::task::spawn_blocking(query_best_if_pair)
+                let next_pair = tauri::async_runtime::spawn_blocking(query_best_if_pair)
                     .await
                     .unwrap_or(last_pair);
                 if next_pair != last_pair {

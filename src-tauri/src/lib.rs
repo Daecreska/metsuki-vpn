@@ -746,7 +746,9 @@ impl SharedEngine {
             let sb_bin = singbox_bin.clone().ok_or_else(|| {
                 "TUN Bridge Mode requires sing-box.exe alongside xray.exe in runtime/core/.".to_string()
             })?;
-            let xr_bin = xray_bin.clone().unwrap();
+            let xr_bin = xray_bin
+                .clone()
+                .ok_or_else(|| "xray.exe not found in runtime/core/.".to_string())?;
             let xray_socks_port = pick_free_port()?;
             let xray_cfg = build_xray_config_with_opts(
                 &target,
@@ -775,7 +777,9 @@ impl SharedEngine {
                 standby_ids: Vec::new(),
             }
         } else if use_xray_engine {
-            let xr_bin = xray_bin.clone().unwrap();
+            let xr_bin = xray_bin
+                .clone()
+                .ok_or_else(|| "xray.exe not found in runtime/core/.".to_string())?;
             let cfg = build_xray_config_with_opts(
                 &target,
                 &prefs,
@@ -1304,6 +1308,43 @@ fn setup_tray(app: &AppHandle, engine: Arc<SharedEngine>) -> tauri::Result<()> {
     Ok(())
 }
 
+static STARTUP_FINISHED: AtomicBool = AtomicBool::new(false);
+
+fn append_crash_log(line: &str) {
+    let crash_dir = crate::state::resolve_local_data_dir().join("Sutemi");
+    let _ = std::fs::create_dir_all(&crash_dir);
+    let crash_file = crash_dir.join("crash.log");
+    let ts = Utc::now().to_rfc3339();
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&crash_file)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn show_startup_error_dialog(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let title: Vec<u16> = "Sutemi — Startup Error\0".encode_utf16().collect();
+    let text: Vec<u16> = format!("{message}\n\nLog: %LOCALAPPDATA%\\Sutemi\\crash.log\0")
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let _ = MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(all(windows, not(test))))]
+fn show_startup_error_dialog(_message: &str) {}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 1. Sutemi GUI binary must never act as a Windows Service host (dedicated SutemiHelperService.exe owns SCM role)
@@ -1329,15 +1370,17 @@ pub fn run() {
         std::thread::sleep(std::time::Duration::from_millis(700));
     }
 
+    STARTUP_FINISHED.store(false, Ordering::SeqCst);
+
     // Install panic hook & Windows console control handler for Proxy Deadman Switch
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_proxy_emergency_sync();
-        let crash_dir = crate::state::resolve_local_data_dir().join("Sutemi");
-        let _ = std::fs::create_dir_all(&crash_dir);
-        let crash_file = crash_dir.join("crash.log");
-        let ts = Utc::now().to_rfc3339();
-        let _ = std::fs::write(&crash_file, format!("[{ts}] Sutemi panic: {info}\n"));
+        let msg = format!("Sutemi panic: {info}");
+        append_crash_log(&msg);
+        if !STARTUP_FINISHED.load(Ordering::SeqCst) {
+            show_startup_error_dialog(&msg);
+        }
         prev_hook(info);
     }));
     install_console_ctrl_handler();
@@ -1366,7 +1409,10 @@ pub fn run() {
 
             app.manage(Arc::clone(&engine));
 
-            let _ = setup_tray(app.handle(), Arc::clone(&engine));
+            if let Err(e) = setup_tray(app.handle(), Arc::clone(&engine)) {
+                push_log(&engine.logs, format!("Tray init warning: {e}"));
+                eprintln!("[Sutemi] Tray init warning: {e}");
+            }
 
             let handle_init = app.handle().clone();
             let eng_init = Arc::clone(&engine);
@@ -1429,9 +1475,17 @@ pub fn run() {
             commands::app_install_helper_service,
         ]);
 
-    let app = builder
-        .build(tauri::generate_context!())
-        .expect("error while building Sutemi Tauri application");
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(e) => {
+            let msg = format!("Failed to initialize Sutemi application: {e}");
+            append_crash_log(&msg);
+            eprintln!("[Sutemi] {msg}");
+            show_startup_error_dialog(&msg);
+            std::process::exit(1);
+        }
+    };
+    STARTUP_FINISHED.store(true, Ordering::SeqCst);
 
     app.run(|app_handle, event| match event {
         RunEvent::ExitRequested { .. } | RunEvent::Exit => {

@@ -229,15 +229,19 @@ fn clean_name_and_country(raw: Option<&str>, proto: &str, host: &str) -> (String
         "SS",
         proto,
     ] {
-        if strip_target.len() > prefix.len()
-            && strip_target[..prefix.len()].eq_ignore_ascii_case(prefix)
-        {
-            let rest = strip_target[prefix.len()..].trim_start();
-            if rest.starts_with('·') || rest.starts_with('-') || rest.starts_with('|') {
-                let mut chars = rest.chars();
-                chars.next();
-                strip_target = chars.as_str().trim_start();
-                break;
+        if strip_target.len() > prefix.len() {
+            if let Some(head) = strip_target.get(..prefix.len()) {
+                if head.eq_ignore_ascii_case(prefix) {
+                    if let Some(tail) = strip_target.get(prefix.len()..) {
+                        let rest = tail.trim_start();
+                        if rest.starts_with('·') || rest.starts_with('-') || rest.starts_with('|') {
+                            let mut chars = rest.chars();
+                            chars.next();
+                            strip_target = chars.as_str().trim_start();
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -257,10 +261,12 @@ fn clean_name_and_country(raw: Option<&str>, proto: &str, host: &str) -> (String
         let lower = useful.to_ascii_lowercase();
         let cc_low = country.to_ascii_lowercase();
         if lower.starts_with(&format!("{cc_low} ")) || lower.starts_with(&format!("{cc_low}-")) {
-            useful = useful[2..]
-                .trim_start_matches([' ', '-', ':', '·', '|'])
-                .trim()
-                .to_string();
+            if let Some(tail) = useful.get(cc_low.len()..) {
+                useful = tail
+                    .trim_start_matches([' ', '-', ':', '·', '|'])
+                    .trim()
+                    .to_string();
+            }
         }
     }
 
@@ -2485,5 +2491,26 @@ Reserved = 12, 34, 56
         assert_eq!(wg_uri.country, "FI");
         assert_eq!(wg_uri.singbox_outbound["mtu"], 1380);
         assert_eq!(wg_uri.singbox_outbound["reserved"], json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn sanitizes_emoji_and_cyrillic_prefixed_legacy_profiles_without_panicking() {
+        for raw_name in [
+            "🇩🇪 Germany Fast",
+            "🚀 Turbo Node",
+            "🇷🇺 Москва-1",
+            "[DE] 🇩🇪 Frankfurt",
+            "⚡ Fast",
+        ] {
+            let mut prof = into_server_profile(
+                1,
+                1,
+                parse_single_uri("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=tls#Test").unwrap(),
+                Some(42),
+            );
+            prof.name = raw_name.to_string();
+            assert!(sanitize_profile_legacy(&mut prof));
+            assert!(!prof.name.is_empty());
+        }
     }
 }

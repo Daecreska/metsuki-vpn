@@ -1172,7 +1172,7 @@ mod win_helper {
                 }
                 Err(e) => {
                     let busy = unsafe { GetLastError() } == ERROR_PIPE_BUSY;
-                    if (busy || attempt < 2) && attempt < 2 {
+                    if (busy || e.kind() != std::io::ErrorKind::NotFound) && attempt < 2 {
                         unsafe {
                             let pipe_w = to_wide_null(HELPER_PIPE_NAME);
                             let _ = WaitNamedPipeW(pipe_w.as_ptr(), 450);

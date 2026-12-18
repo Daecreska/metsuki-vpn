@@ -446,8 +446,9 @@ pub fn spawn_background_monitors(app: AppHandle, engine: Arc<SharedEngine>) {
             };
 
             let mut line_buf = String::with_capacity(256);
-            let mut last_delay_probe =
-                Instant::now() - Duration::from_secs(LIVE_DELAY_INTERVAL_SECS.saturating_sub(2));
+            let mut last_delay_probe = Instant::now()
+                .checked_sub(Duration::from_secs(LIVE_DELAY_INTERVAL_SECS.saturating_sub(2)))
+                .unwrap_or_else(Instant::now);
 
             loop {
                 let next_chunk = tokio::time::timeout(Duration::from_secs(3), resp.chunk()).await;
