@@ -99,6 +99,13 @@ pub fn singbox_uses_auto_stack(version_str: &str) -> bool {
     )
 }
 
+pub fn singbox_uses_new_dns(version_str: &str) -> bool {
+    matches!(
+        parse_semver_pair(version_str),
+        Some((major, minor)) if major > 1 || (major == 1 && minor >= 14)
+    )
+}
+
 pub fn xray_major_version(version_str: &str) -> Option<u32> {
     parse_semver_pair(version_str).map(|(major, _)| major)
 }
@@ -707,13 +714,6 @@ pub fn build_singbox_config_with_opts(
             "server": "dns-bootstrap"
         }));
     }
-    if prefs.leak_guard.block_ads_trackers {
-        dns_rules.push(json!({
-            "domain_suffix": AD_TRACKER_DOMAINS,
-            "server": "dns-block",
-            "disable_cache": true
-        }));
-    }
 
     let mut route_rules: Vec<Value> = vec![
         json!({ "action": "sniff" }),
@@ -738,30 +738,14 @@ pub fn build_singbox_config_with_opts(
     let (route_final, dns_final) =
         append_singbox_routing_rules(&mut route_rules, &mut dns_rules, prefs, tun_enabled);
 
-    let dns = json!({
-        "servers": [
-            {
-                "tag": "dns-remote",
-                "address": remote_doh,
-                "address_resolver": "dns-bootstrap",
-                "strategy": dns_strategy,
-                "detour": TAG_MAIN_TUNNEL
-            },
-            {
-                "tag": "dns-bootstrap",
-                "type": "local",
-                "detour": TAG_DIRECT
-            },
-            {
-                "tag": "dns-block",
-                "address": "rcode://success"
-            }
-        ],
-        "rules": dns_rules,
-        "final": dns_final,
-        "strategy": dns_strategy,
-        "independent_cache": true
-    });
+    let dns = build_singbox_dns_block(
+        remote_doh,
+        dns_strategy,
+        dns_rules,
+        dns_final,
+        prefs.leak_guard.block_ads_trackers,
+        singbox_version,
+    );
 
     let config = json!({
         "log": {
@@ -787,6 +771,124 @@ pub fn build_singbox_config_with_opts(
     Ok((config, standby_ids))
 }
 
+pub fn build_probe_dns_server(singbox_version: &str) -> Value {
+    if singbox_uses_new_dns(singbox_version) {
+        json!({ "tag": "dns-local", "type": "local" })
+    } else {
+        json!({ "tag": "dns-local", "address": "local", "detour": TAG_DIRECT })
+    }
+}
+
+fn build_singbox_dns_block(
+    remote_doh: &str,
+    dns_strategy: &str,
+    mut dns_rules: Vec<Value>,
+    dns_final: &str,
+    block_ads_trackers: bool,
+    singbox_version: &str,
+) -> Value {
+    if singbox_uses_new_dns(singbox_version) {
+        if block_ads_trackers {
+            dns_rules.insert(
+                0,
+                json!({
+                    "domain_suffix": AD_TRACKER_DOMAINS,
+                    "action": "predefined",
+                    "rcode": "NOERROR"
+                }),
+            );
+        }
+        let remote_server = if let Ok(parsed) = url::Url::parse(remote_doh) {
+            if let Some(host) = parsed.host_str() {
+                let path = if parsed.path().is_empty() {
+                    "/dns-query"
+                } else {
+                    parsed.path()
+                };
+                let mut srv = Map::new();
+                srv.insert("tag".into(), json!("dns-remote"));
+                srv.insert(
+                    "type".into(),
+                    json!(if parsed.scheme() == "tls" { "tls" } else { "https" }),
+                );
+                srv.insert("server".into(), json!(host));
+                srv.insert(
+                    "server_port".into(),
+                    json!(parsed.port_or_known_default().unwrap_or(443)),
+                );
+                srv.insert("domain_resolver".into(), json!("dns-bootstrap"));
+                srv.insert("detour".into(), json!(TAG_MAIN_TUNNEL));
+                if parsed.scheme() == "https" {
+                    srv.insert("path".into(), json!(path));
+                }
+                Value::Object(srv)
+            } else {
+                json!({
+                    "tag": "dns-remote",
+                    "type": "udp",
+                    "server": remote_doh,
+                    "detour": TAG_MAIN_TUNNEL
+                })
+            }
+        } else {
+            json!({
+                "tag": "dns-remote",
+                "type": "udp",
+                "server": remote_doh,
+                "detour": TAG_MAIN_TUNNEL
+            })
+        };
+        json!({
+            "servers": [
+                remote_server,
+                {
+                    "tag": "dns-bootstrap",
+                    "type": "local"
+                }
+            ],
+            "rules": dns_rules,
+            "final": dns_final,
+            "strategy": dns_strategy,
+            "independent_cache": true
+        })
+    } else {
+        if block_ads_trackers {
+            dns_rules.insert(
+                0,
+                json!({
+                    "domain_suffix": AD_TRACKER_DOMAINS,
+                    "server": "dns-block",
+                    "disable_cache": true
+                }),
+            );
+        }
+        json!({
+            "servers": [
+                {
+                    "tag": "dns-remote",
+                    "address": remote_doh,
+                    "address_resolver": "dns-bootstrap",
+                    "strategy": dns_strategy,
+                    "detour": TAG_MAIN_TUNNEL
+                },
+                {
+                    "tag": "dns-bootstrap",
+                    "address": "local",
+                    "detour": TAG_DIRECT
+                },
+                {
+                    "tag": "dns-block",
+                    "address": "rcode://success"
+                }
+            ],
+            "rules": dns_rules,
+            "final": dns_final,
+            "strategy": dns_strategy,
+            "independent_cache": true
+        })
+    }
+}
+
 /// Builds a lightweight sing-box 1.11+ config solely for real Clash-API latency probing
 /// and optional speed racing (when `mixed_port` is provided).
 pub fn build_probe_singbox_config(
@@ -794,7 +896,7 @@ pub fn build_probe_singbox_config(
     clash_port: u16,
     clash_secret: &str,
 ) -> Value {
-    build_probe_singbox_config_with_mixed(profiles, None, clash_port, clash_secret)
+    build_probe_singbox_config_with_opts(profiles, None, clash_port, clash_secret, "1.11.15")
 }
 
 pub fn build_probe_singbox_config_with_mixed(
@@ -802,6 +904,16 @@ pub fn build_probe_singbox_config_with_mixed(
     mixed_port: Option<u16>,
     clash_port: u16,
     clash_secret: &str,
+) -> Value {
+    build_probe_singbox_config_with_opts(profiles, mixed_port, clash_port, clash_secret, "1.11.15")
+}
+
+pub fn build_probe_singbox_config_with_opts(
+    profiles: &[ServerProfile],
+    mixed_port: Option<u16>,
+    clash_port: u16,
+    clash_secret: &str,
+    singbox_version: &str,
 ) -> Value {
     let probe_nodes: Vec<&ServerProfile> = profiles
         .iter()
@@ -847,9 +959,7 @@ pub fn build_probe_singbox_config_with_mixed(
     json!({
         "log": { "level": "warn", "timestamp": false },
         "dns": {
-            "servers": [
-                { "tag": "dns-local", "type": "local", "detour": TAG_DIRECT }
-            ],
+            "servers": [build_probe_dns_server(singbox_version)],
             "strategy": "ipv4_only"
         },
         "inbounds": inbounds,
@@ -954,13 +1064,6 @@ pub fn build_xray_tun_bridge_singbox_config(
             "server": "dns-bootstrap"
         }));
     }
-    if prefs.leak_guard.block_ads_trackers {
-        dns_rules.push(json!({
-            "domain_suffix": AD_TRACKER_DOMAINS,
-            "server": "dns-block",
-            "disable_cache": true
-        }));
-    }
 
     let mut route_rules = vec![
         json!({ "action": "sniff" }),
@@ -983,32 +1086,18 @@ pub fn build_xray_tun_bridge_singbox_config(
     let (route_final, dns_final) =
         append_singbox_routing_rules(&mut route_rules, &mut dns_rules, prefs, true);
 
+    let dns = build_singbox_dns_block(
+        remote_doh,
+        dns_strategy,
+        dns_rules,
+        dns_final,
+        prefs.leak_guard.block_ads_trackers,
+        singbox_version,
+    );
+
     json!({
         "log": { "level": "info", "timestamp": true },
-        "dns": {
-            "servers": [
-                {
-                    "tag": "dns-remote",
-                    "address": remote_doh,
-                    "address_resolver": "dns-bootstrap",
-                    "strategy": dns_strategy,
-                    "detour": TAG_MAIN_TUNNEL
-                },
-                {
-                    "tag": "dns-bootstrap",
-                    "type": "local",
-                    "detour": TAG_DIRECT
-                },
-                {
-                    "tag": "dns-block",
-                    "address": "rcode://success"
-                }
-            ],
-            "rules": dns_rules,
-            "final": dns_final,
-            "strategy": dns_strategy,
-            "independent_cache": true
-        },
+        "dns": dns,
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
@@ -1572,9 +1661,13 @@ mod tests {
 
         let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
         let bootstrap = dns_servers.iter().find(|s| s["tag"] == "dns-bootstrap").unwrap();
-        assert_eq!(bootstrap["type"], "local");
+        assert_eq!(bootstrap["address"], "local");
         assert_eq!(bootstrap["detour"], TAG_DIRECT);
-        assert!(bootstrap.get("address").is_none());
+        assert!(bootstrap.get("type").is_none());
+
+        let probe_cfg = build_probe_singbox_config(&[], 19090, "sec");
+        assert_eq!(probe_cfg["dns"]["servers"][0]["address"], "local");
+        assert!(probe_cfg["dns"]["servers"][0].get("type").is_none());
 
         let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
         assert!(!dns_rules.iter().any(|r| r.get("outbound").is_some()));

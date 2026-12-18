@@ -3,7 +3,7 @@ use crate::network_probe::verify_candidates_via_singbox;
 use crate::parser::{
     into_server_profile, is_blocked_host, is_blocked_ip, parse_subscription_payload,
     pre_filter_tcp_candidates, ADAPTIVE_FALLBACK_MAX_MS, ADAPTIVE_MIN_FAST_COUNT, FINAL_MAX_KEEP,
-    MAX_FAST_PING_MS, STAGE2_VERIFY_CAP, UNFILTERED_MAX_MS,
+    MAX_FAST_PING_MS, STAGE2_VERIFY_CAP, TCP_PREFILTER_TIMEOUT_MS, UNFILTERED_MAX_MS,
 };
 use crate::state::SutemiPaths;
 use crate::types::{LatencyProgressEvent, ServerProfile};
@@ -225,7 +225,7 @@ where
         38,
         0,
         format!(
-            "Stage 1: TCP pre-filter (450 ms) & /24 dedup on {} nodes...",
+            "Stage 1: TCP pre-filter ({TCP_PREFILTER_TIMEOUT_MS} ms) & /24 dedup on {} nodes...",
             parsed.len()
         ),
     );
@@ -241,7 +241,7 @@ where
     if stage1.is_empty() {
         emit_import_progress(&mut on_progress, false, 100, 0, String::new());
         return Err(format!(
-            "0 servers responded to Stage 1 TCP pre-filter (450 ms) out of {raw_count} nodes."
+            "0 servers responded to Stage 1 TCP pre-filter ({TCP_PREFILTER_TIMEOUT_MS} ms) out of {raw_count} nodes."
         ));
     }
 

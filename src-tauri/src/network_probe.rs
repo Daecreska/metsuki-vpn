@@ -1,10 +1,11 @@
 use crate::ai_radar::{fetch_exit_ip_info, measure_tunnel_speed, measure_tunnel_upload_bps};
 use crate::config_builder::{
-    build_probe_singbox_config, build_probe_singbox_config_with_mixed, node_tag, prepare_outbound,
+    build_probe_dns_server, build_probe_singbox_config_with_opts, node_tag, prepare_outbound,
 };
 use crate::core_manager::{
-    build_local_api_client, clash_switch_selector, clash_test_delay, generate_session_secret,
-    pick_free_port, push_log, spawn_core_process, validate_singbox_config, wait_for_core_ready,
+    build_local_api_client, clash_switch_selector, clash_test_delay, detect_core_version,
+    generate_session_secret, pick_free_port, push_log, spawn_core_process,
+    validate_singbox_config, wait_for_core_ready,
 };
 use crate::state::{write_json_atomic, SutemiPaths};
 use crate::types::{CoreKind, LatencyProgressEvent, ServerProfile};
@@ -28,8 +29,11 @@ pub struct LatencyScanResult {
     pub cancelled: bool,
 }
 
+const FALLBACK_DELAY_TEST_URL: &str = "http://cp.cloudflare.com/generate_204";
+
 /// Two-step real proxy latency measurement inside an isolated sing-box instance:
-/// 1) Warm-up request validates TLS/Reality handshake, auth, and HTTP 204 proxy tunnel.
+/// 1) Warm-up request validates TLS/Reality handshake, auth, and HTTP 204 proxy tunnel
+///    (falling back to Cloudflare generate_204 on fast non-timeout rejection).
 /// 2) 2nd warm ping measures steady-state RTT without cold handshake overhead.
 pub async fn warm_clash_delay(
     client: &Client,
@@ -42,16 +46,31 @@ pub async fn warm_clash_delay(
     if cancel.is_cancelled() {
         return None;
     }
+    let started = Instant::now();
     let first = tokio::select! {
         _ = cancel.cancelled() => return None,
         r = clash_test_delay(client, clash_port, secret, tag, DELAY_TEST_URL, timeout_ms) => r,
     };
-    if first.is_err() || cancel.is_cancelled() {
+    let probe_url = match first {
+        Ok(ms) if ms > 0 => DELAY_TEST_URL,
+        Err(ref err) if !cancel.is_cancelled() && started.elapsed().as_millis() < 2200 && err != "Timeout" => {
+            let fb = tokio::select! {
+                _ = cancel.cancelled() => return None,
+                r = clash_test_delay(client, clash_port, secret, tag, FALLBACK_DELAY_TEST_URL, timeout_ms) => r,
+            };
+            if fb.is_err() {
+                return None;
+            }
+            FALLBACK_DELAY_TEST_URL
+        }
+        _ => return None,
+    };
+    if cancel.is_cancelled() {
         return None;
     }
     let second = tokio::select! {
         _ = cancel.cancelled() => return None,
-        r = clash_test_delay(client, clash_port, secret, tag, DELAY_TEST_URL, timeout_ms) => r,
+        r = clash_test_delay(client, clash_port, secret, tag, probe_url, timeout_ms) => r,
     };
     match second {
         Ok(warm_ms) if warm_ms > 0 => Some(warm_ms),
@@ -61,25 +80,35 @@ pub async fn warm_clash_delay(
 
 /// Recursively filters out any single malformed outbound from a probe chunk via `sing-box check`
 /// so one bad node in a subscription never breaks verification for the remaining candidates.
+#[allow(clippy::too_many_arguments)]
 fn filter_valid_probe_chunk<'a>(
     singbox_bin: &'a Path,
     cfg_path: &'a Path,
     chunk: Vec<ServerProfile>,
     clash_port: u16,
     secret: &'a str,
+    singbox_version: &'a str,
     cancel: &'a CancellationToken,
     logs: &'a Arc<Mutex<VecDeque<String>>>,
+    first_err: &'a mut Option<String>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<ServerProfile>> + Send + 'a>> {
     Box::pin(async move {
         if chunk.is_empty() || cancel.is_cancelled() {
             return Vec::new();
         }
-        let cfg = build_probe_singbox_config(&chunk, clash_port, secret);
+        let cfg =
+            build_probe_singbox_config_with_opts(&chunk, None, clash_port, secret, singbox_version);
         if write_json_atomic(cfg_path, &cfg).is_err() {
             return Vec::new();
         }
-        if validate_singbox_config(singbox_bin, cfg_path).await.is_ok() {
-            return chunk;
+        match validate_singbox_config(singbox_bin, cfg_path).await {
+            Ok(()) => return chunk,
+            Err(err) => {
+                if first_err.is_none() {
+                    push_log(logs, format!("Probe config check failed: {err}"));
+                    *first_err = Some(err);
+                }
+            }
         }
         if chunk.len() == 1 {
             push_log(
@@ -99,8 +128,10 @@ fn filter_valid_probe_chunk<'a>(
             left.to_vec(),
             clash_port,
             secret,
+            singbox_version,
             cancel,
             logs,
+            first_err,
         )
         .await;
         let mut right_valid = filter_valid_probe_chunk(
@@ -109,8 +140,10 @@ fn filter_valid_probe_chunk<'a>(
             right.to_vec(),
             clash_port,
             secret,
+            singbox_version,
             cancel,
             logs,
+            first_err,
         )
         .await;
         valid.append(&mut right_valid);
@@ -163,6 +196,9 @@ where
         delta_completed: HashMap::new(),
     });
 
+    let singbox_ver = detect_core_version(singbox_bin, CoreKind::SingBox).await;
+    let mut first_check_err: Option<String> = None;
+
     for (batch_idx, raw_chunk) in targets.chunks(PROBE_BATCH_SIZE).enumerate() {
         if cancel.is_cancelled() {
             cancelled = true;
@@ -181,8 +217,10 @@ where
             raw_chunk.to_vec(),
             clash_port,
             &secret,
+            &singbox_ver,
             &cancel,
             &logs,
+            &mut first_check_err,
         )
         .await;
 
@@ -206,7 +244,13 @@ where
             continue;
         }
 
-        let probe_cfg = build_probe_singbox_config(&valid_chunk, clash_port, &secret);
+        let probe_cfg = build_probe_singbox_config_with_opts(
+            &valid_chunk,
+            None,
+            clash_port,
+            &secret,
+            &singbox_ver,
+        );
         let mut probe_core = match spawn_core_process(
             CoreKind::SingBox,
             singbox_bin,
@@ -371,10 +415,13 @@ where
         return Ok((HashMap::new(), false));
     }
 
+    let singbox_ver = detect_core_version(singbox_bin, CoreKind::SingBox).await;
     let client = build_local_api_client();
     let mut verified: HashMap<i64, i64> = HashMap::with_capacity(total);
     let mut done = 0usize;
     let mut online_count = 0usize;
+    let mut valid_total = 0usize;
+    let mut first_check_err: Option<String> = None;
     let mut cancelled = false;
 
     for (batch_idx, raw_chunk) in candidates.chunks(PROBE_BATCH_SIZE).enumerate() {
@@ -395,11 +442,14 @@ where
             raw_chunk.to_vec(),
             clash_port,
             &secret,
+            &singbox_ver,
             cancel,
             logs,
+            &mut first_check_err,
         )
         .await;
 
+        valid_total += valid_chunk.len();
         done += raw_chunk.len().saturating_sub(valid_chunk.len());
 
         if cancel.is_cancelled() {
@@ -414,7 +464,13 @@ where
             continue;
         }
 
-        let probe_cfg = build_probe_singbox_config(&valid_chunk, clash_port, &secret);
+        let probe_cfg = build_probe_singbox_config_with_opts(
+            &valid_chunk,
+            None,
+            clash_port,
+            &secret,
+            &singbox_ver,
+        );
         let mut probe_core = match spawn_core_process(
             CoreKind::SingBox,
             singbox_bin,
@@ -493,6 +549,10 @@ where
             cancelled = true;
             break;
         }
+    }
+
+    if let Some(detail) = first_check_err.filter(|_| !cancelled && valid_total == 0) {
+        return Err(format!("sing-box config check rejected all candidates: {detail}"));
     }
 
     Ok((verified, cancelled))
@@ -607,6 +667,7 @@ pub async fn race_top_candidates(
         return Err("No compatible sing-box candidates available for Connection Racing".into());
     }
 
+    let singbox_ver = detect_core_version(singbox_bin, CoreKind::SingBox).await;
     let clash_port = pick_free_port()?;
     let mixed_port = pick_free_port()?;
     let secret = generate_session_secret()?;
@@ -614,6 +675,7 @@ pub async fn race_top_candidates(
         .data_dir
         .join(format!("probe-race-{}.json", std::process::id()));
     let cancel = CancellationToken::new();
+    let mut first_check_err: Option<String> = None;
 
     let top = filter_valid_probe_chunk(
         singbox_bin,
@@ -621,17 +683,28 @@ pub async fn race_top_candidates(
         raw_top,
         clash_port,
         &secret,
+        &singbox_ver,
         &cancel,
         &logs,
+        &mut first_check_err,
     )
     .await;
 
     if top.is_empty() {
         let _ = std::fs::remove_file(&cfg_path);
-        return Err("None of the top candidate servers have a valid configuration".into());
+        return Err(match first_check_err {
+            Some(detail) => format!("Candidate server config check failed: {detail}"),
+            None => "None of the top candidate servers have a valid configuration".into(),
+        });
     }
 
-    let cfg = build_probe_singbox_config_with_mixed(&top, Some(mixed_port), clash_port, &secret);
+    let cfg = build_probe_singbox_config_with_opts(
+        &top,
+        Some(mixed_port),
+        clash_port,
+        &secret,
+        &singbox_ver,
+    );
     let client = build_local_api_client();
 
     let mut probe_core = match spawn_core_process(
@@ -823,12 +896,14 @@ where
         return Ok((Vec::new(), false));
     }
 
+    let singbox_ver = detect_core_version(singbox_bin, CoreKind::SingBox).await;
     let mixed_port = pick_free_port()?;
     let clash_port = pick_free_port()?;
     let secret = generate_session_secret()?;
     let cfg_path = paths
         .data_dir
         .join(format!("probe-speed-ip-{}.json", std::process::id()));
+    let mut first_check_err: Option<String> = None;
 
     let valid_targets = filter_valid_probe_chunk(
         singbox_bin,
@@ -836,8 +911,10 @@ where
         targets,
         clash_port,
         &secret,
+        &singbox_ver,
         &cancel,
         &logs,
+        &mut first_check_err,
     )
     .await;
 
@@ -861,7 +938,10 @@ where
 
     if valid_targets.is_empty() {
         let _ = std::fs::remove_file(&cfg_path);
-        return Err("None of the selected servers have a valid sing-box configuration".into());
+        return Err(match first_check_err {
+            Some(detail) => format!("sing-box config check failed: {detail}"),
+            None => "None of the selected servers have a valid sing-box configuration".into(),
+        });
     }
 
     let total = valid_targets.len();
@@ -881,7 +961,7 @@ where
     let cfg = json!({
         "log": { "level": "warn", "timestamp": false },
         "dns": {
-            "servers": [{ "tag": "dns-local", "type": "local", "detour": "direct" }],
+            "servers": [build_probe_dns_server(&singbox_ver)],
             "strategy": "ipv4_only"
         },
         "inbounds": [{

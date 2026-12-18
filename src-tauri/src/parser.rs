@@ -21,7 +21,7 @@ pub const MAX_FAST_PING_MS: i64 = 200;
 pub const ADAPTIVE_FALLBACK_MAX_MS: i64 = 320;
 pub const ADAPTIVE_MIN_FAST_COUNT: usize = 15;
 pub const UNFILTERED_MAX_MS: i64 = 500;
-const TCP_PREFILTER_TIMEOUT_MS: u64 = 450;
+pub const TCP_PREFILTER_TIMEOUT_MS: u64 = 850;
 const MAX_NODES_PER_SUBNET_24: usize = 2;
 const MAX_NODES_PER_IMPORT: usize = 4000;
 const STAGE1_TCP_PROBE_POOL: usize = 900;
@@ -1968,8 +1968,8 @@ fn node_priority_score(n: &ParsedNode) -> i32 {
     score
 }
 
-/// Stage 1: Transport-aware pre-filter & fast TCP socket check (450 ms).
-/// - For TCP transports (`VLESS`, `VMESS`, `TROJAN`, `SS`), runs fast 450ms `TcpStream::connect`.
+/// Stage 1: Transport-aware pre-filter & fast TCP socket check (850 ms).
+/// - For TCP transports (`VLESS`, `VMESS`, `TROJAN`, `SS`), runs fast 850ms `TcpStream::connect`.
 /// - For UDP/QUIC protocols (`HY2`, `TUIC`, `WIREGUARD`), skips TCP probing (which fails on pure UDP
 ///   ports) and preserves a dedicated priority quota directly for Stage 2 real core verification.
 /// - Enforces strict TLS filter, decoy host rejection, and IPv4 /24 subnet deduplication.
@@ -2018,7 +2018,7 @@ pub async fn pre_filter_tcp_candidates(
         }
     }
 
-    let sem = Arc::new(Semaphore::new(24));
+    let sem = Arc::new(Semaphore::new(32));
     let mut handles = Vec::with_capacity(tcp_nodes.len());
 
     for node in tcp_nodes {
@@ -2032,13 +2032,12 @@ pub async fn pre_filter_tcp_candidates(
             if tok.is_cancelled() {
                 return None;
             }
-            let target = format!("{}:{}", node.address, node.port);
             let started = Instant::now();
             let res = tokio::select! {
                 _ = tok.cancelled() => return None,
                 r = timeout(
                     Duration::from_millis(TCP_PREFILTER_TIMEOUT_MS),
-                    TcpStream::connect(&target),
+                    TcpStream::connect((node.address.as_str(), node.port)),
                 ) => r,
             };
             match res {

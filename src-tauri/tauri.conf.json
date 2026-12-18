@@ -36,7 +36,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../runtime/core/": "runtime/core/"
+      "../runtime/core/": "runtime/core/",
+      "icons/icon.ico": "sutemi.ico"
     },
     "windows": {
       "webviewInstallMode": {
@@ -44,7 +45,8 @@
       },
       "nsis": {
         "installMode": "currentUser",
-        "installerIcon": "icons/icon.ico"
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "windows/hooks.nsh"
       }
     }
   }
