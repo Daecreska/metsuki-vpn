@@ -109,10 +109,8 @@ impl CoreCapabilities {
             if !self.tuic {
                 return Err(format!("{} does not support TUIC", self.kind.as_str()));
             }
-        } else if proto == "wireguard" || proto == "wg" {
-            if !self.wireguard {
-                return Err(format!("{} does not support WireGuard", self.kind.as_str()));
-            }
+        } else if (proto == "wireguard" || proto == "wg") && !self.wireguard {
+            return Err(format!("{} does not support WireGuard", self.kind.as_str()));
         }
 
         if (transport_type == "xhttp" || transport_type == "splithttp" || requires_xray) && !self.xhttp {

@@ -660,7 +660,7 @@ pub async fn app_test_latency(
         return Err("No servers selected for latency probe".into());
     }
 
-    let should_prune_dead = prune_dead.unwrap_or_else(|| targets.len() > 1);
+    let should_prune_dead = prune_dead.unwrap_or(targets.len() > 1);
     let should_prune_slow = prune_slow == Some(true) && fast_limit_on;
 
     let cancel = CancellationToken::new();

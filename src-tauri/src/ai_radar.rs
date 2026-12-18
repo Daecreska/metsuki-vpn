@@ -499,19 +499,19 @@ pub async fn measure_tunnel_speed_with_client(
         let started = Instant::now();
         if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(12)).send().await {
             if resp.status().is_success() {
-                if let Ok(bytes) = tokio::time::timeout(Duration::from_secs(12), resp.bytes()).await {
-                    if let Ok(bytes) = bytes {
-                        let len = bytes.len() as u64;
-                        let ms = started.elapsed().as_millis().max(1) as u64;
-                        if len >= 64_000 {
-                            let mbps = (len as f64 * 8.0) / (ms as f64 / 1000.0) / 1_000_000.0;
-                            return Ok(SpeedMeasureResult {
-                                download_mbps: (mbps * 10.0).round() / 10.0,
-                                bytes: len,
-                                elapsed_ms: ms,
-                                source: label.into(),
-                            });
-                        }
+                if let Ok(Ok(bytes)) =
+                    tokio::time::timeout(Duration::from_secs(12), resp.bytes()).await
+                {
+                    let len = bytes.len() as u64;
+                    let ms = started.elapsed().as_millis().max(1) as u64;
+                    if len >= 64_000 {
+                        let mbps = (len as f64 * 8.0) / (ms as f64 / 1000.0) / 1_000_000.0;
+                        return Ok(SpeedMeasureResult {
+                            download_mbps: (mbps * 10.0).round() / 10.0,
+                            bytes: len,
+                            elapsed_ms: ms,
+                            source: label.into(),
+                        });
                     }
                 }
             }

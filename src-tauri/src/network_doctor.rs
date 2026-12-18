@@ -412,7 +412,7 @@ fn query_default_interface_mtu() -> Option<u16> {
             return None;
         }
         let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
-        row.Family = AF_INET as u16;
+        row.Family = AF_INET;
         row.InterfaceIndex = if_idx;
         if GetIpInterfaceEntry(&mut row) != 0 || row.NlMtu == 0 {
             return None;

@@ -1897,7 +1897,7 @@ mod win_helper {
                             .as_millis()
                             .min(u32::MAX as u128) as u32;
                         if rem == 0 || WaitForSingleObject(ev, rem) != WAIT_OBJECT_0 {
-                            let _ = CancelIoEx(pipe, &mut ov);
+                            let _ = CancelIoEx(pipe, &ov);
                             CloseHandle(ev);
                             return Err("Timed out reading request from pipe client".into());
                         }
@@ -2021,7 +2021,7 @@ mod win_helper {
         let pipe_w = to_wide_null(HELPER_PIPE_NAME);
 
         while !STOP_FLAG.load(Ordering::SeqCst) {
-            let mut sa = SECURITY_ATTRIBUTES {
+            let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: sd,
                 bInheritHandle: 0,
@@ -2034,7 +2034,7 @@ mod win_helper {
                 65536,
                 65536,
                 0,
-                &mut sa,
+                &sa,
             );
             if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
                 std::thread::sleep(Duration::from_millis(200));
@@ -2057,7 +2057,7 @@ mod win_helper {
                 } else if err == ERROR_IO_PENDING {
                     loop {
                         if STOP_FLAG.load(Ordering::SeqCst) {
-                            let _ = CancelIoEx(pipe, &mut ov);
+                            let _ = CancelIoEx(pipe, &ov);
                             break;
                         }
                         if WaitForSingleObject(ev, 250) == WAIT_OBJECT_0 {

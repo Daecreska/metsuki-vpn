@@ -557,6 +557,7 @@ pub fn build_singbox_config(
 /// - Never emits 1.12+ fields (e.g., `fragment`) when running on `sing-box 1.11.x`.
 /// - Uses `"stack": "gvisor"` + safe clamped MTU (`prefs.tun_mtu` clamped `1280..=1500`, default `1400`) on Windows sing-box 1.11.x TUN.
 /// - Supports Relay Bridge chaining (`detour`), Smart Bypass / AI-Only routing, Opt-In Mux, and Leak Guard.
+#[allow(clippy::too_many_arguments)]
 pub fn build_singbox_config_with_opts(
     profiles: &[ServerProfile],
     primary_id: i64,
@@ -689,7 +690,7 @@ pub fn build_singbox_config_with_opts(
 
     let mut proxy_domains: Vec<String> = Vec::new();
     let mut domain_seen: HashSet<String> = HashSet::new();
-    for p in pool.iter().chain(bridge_profile.into_iter()) {
+    for p in pool.iter().chain(bridge_profile) {
         let host = p.address.trim().trim_matches(|c| c == '[' || c == ']');
         if !host.is_empty()
             && host.parse::<IpAddr>().is_err()
@@ -868,6 +869,7 @@ pub fn build_probe_singbox_config_with_mixed(
 
 /// Builds a companion sing-box TUN Bridge config (`tun-in` -> local Xray SOCKS5 inbound)
 /// so XHTTP / TLS-fragment Xray profiles work transparently in full System-wide TUN mode.
+#[allow(clippy::too_many_arguments)]
 pub fn build_xray_tun_bridge_singbox_config(
     primary: &ServerProfile,
     bridge: Option<&ServerProfile>,
@@ -938,7 +940,7 @@ pub fn build_xray_tun_bridge_singbox_config(
 
     let mut proxy_domains = Vec::new();
     let mut seen = HashSet::new();
-    for p in std::iter::once(primary).chain(bridge.into_iter()) {
+    for p in std::iter::once(primary).chain(bridge) {
         let host = p.address.trim().trim_matches(|c| c == '[' || c == ']');
         if !host.is_empty() && host.parse::<IpAddr>().is_err() && seen.insert(host.to_string()) {
             proxy_domains.push(host.to_string());
@@ -1485,7 +1487,7 @@ pub fn build_xray_config_with_opts(
         "1.1.1.1"
     };
     let mut dns_servers: Vec<Value> = vec![json!(primary_dns)];
-    for p in std::iter::once(profile).chain(valid_bridge.into_iter()) {
+    for p in std::iter::once(profile).chain(valid_bridge) {
         let proxy_host = p.address.trim().trim_matches(|c| c == '[' || c == ']');
         if !proxy_host.is_empty() && proxy_host.parse::<IpAddr>().is_err() {
             dns_servers.push(json!({
@@ -1703,7 +1705,8 @@ mod tests {
     #[test]
     fn standby_pool_skips_dead_nodes_and_prefers_live() {
         let p1 = into_server_profile(1, 1, parse_single_uri("hy2://a@1.1.1.2:443#Main").unwrap(), Some(50));
-        let p2 = into_server_profile(2, 1, parse_single_uri("hy2://a@1.1.1.3:443#Dead").unwrap(), Some(-1));
+        let mut p2 = into_server_profile(2, 1, parse_single_uri("hy2://a@1.1.1.3:443#Dead").unwrap(), None);
+        p2.latency = Some(-1);
         let p3 = into_server_profile(3, 1, parse_single_uri("hy2://a@1.1.1.4:443#Live").unwrap(), Some(70));
         let p4 = into_server_profile(4, 1, parse_single_uri("hy2://a@1.1.1.5:443#Untested").unwrap(), None);
 
@@ -1723,8 +1726,10 @@ mod tests {
             Some(30),
         );
 
-        let mut prefs = AppPreferences::default();
-        prefs.failover_mode = "graceful".to_string();
+        let mut prefs = AppPreferences {
+            failover_mode: "graceful".to_string(),
+            ..Default::default()
+        };
         let (cfg_graceful, _) = build_singbox_config_with_opts(
             std::slice::from_ref(&wg),
             1,

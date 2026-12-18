@@ -339,19 +339,20 @@ impl RunningCore {
     }
 
     pub async fn flush_logs(&mut self) {
-        for slot in [
+        for mut h in [
             self.stderr_task.take(),
             self.stdout_task.take(),
             self.bridge_stderr_task.take(),
             self.bridge_stdout_task.take(),
-        ] {
-            if let Some(mut h) = slot {
-                if tokio::time::timeout(Duration::from_millis(300), &mut h)
-                    .await
-                    .is_err()
-                {
-                    h.abort();
-                }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if tokio::time::timeout(Duration::from_millis(300), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
             }
         }
     }
@@ -398,6 +399,16 @@ fn push_proc_line(buf: &Arc<Mutex<Vec<String>>>, line: &str) {
     }
 }
 
+type SpawnRawChildResult = Result<
+    (
+        Child,
+        Option<JobGuard>,
+        Option<tauri::async_runtime::JoinHandle<()>>,
+        Option<tauri::async_runtime::JoinHandle<()>>,
+    ),
+    String,
+>;
+
 fn spawn_raw_child(
     kind: CoreKind,
     bin_path: &Path,
@@ -405,7 +416,7 @@ fn spawn_raw_child(
     config_json: &Value,
     logs: &Arc<Mutex<VecDeque<String>>>,
     process_lines: &Arc<Mutex<Vec<String>>>,
-) -> Result<(Child, Option<JobGuard>, Option<tauri::async_runtime::JoinHandle<()>>, Option<tauri::async_runtime::JoinHandle<()>>), String> {
+) -> SpawnRawChildResult {
     write_json_atomic(config_path, config_json)?;
 
     let mut cmd = Command::new(bin_path);
