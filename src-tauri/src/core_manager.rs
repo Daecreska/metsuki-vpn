@@ -122,19 +122,15 @@ pub fn pick_free_port() -> Result<u16, String> {
     })
 }
 
-pub fn generate_session_secret() -> String {
+pub fn generate_session_secret() -> Result<String, String> {
     let mut buf = [0u8; 24];
-    if getrandom::getrandom(&mut buf).is_err() {
-        let now = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = ((now.wrapping_mul(6364136223846793005).wrapping_add(i as u64)) >> 24) as u8;
-        }
-    }
+    getrandom::getrandom(&mut buf)
+        .map_err(|e| format!("CSPRNG unavailable for Clash API secret: {e}"))?;
     let mut hex = String::with_capacity(buf.len() * 2);
     for b in buf {
         hex.push_str(&format!("{b:02x}"));
     }
-    hex
+    Ok(hex)
 }
 
 pub fn build_local_api_client() -> Client {
@@ -815,4 +811,18 @@ fn url_encode_segment(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_session_secret_returns_csprng_hex() {
+        let s1 = generate_session_secret().expect("CSPRNG must succeed");
+        let s2 = generate_session_secret().expect("CSPRNG must succeed");
+        assert_eq!(s1.len(), 48);
+        assert!(s1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(s1, s2);
+    }
 }

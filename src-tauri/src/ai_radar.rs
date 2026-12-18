@@ -529,6 +529,46 @@ pub async fn measure_tunnel_speed(
     measure_tunnel_speed_with_client(&client, sample_bytes).await
 }
 
+pub async fn measure_tunnel_upload_bps_with_client(
+    client: &Client,
+    sample_bytes: usize,
+) -> u64 {
+    let size = sample_bytes.clamp(65_536, 1_048_576);
+    let payload = vec![0x53u8; size];
+    let started = Instant::now();
+    let Ok(resp) = client
+        .post("https://speed.cloudflare.com/__up")
+        .header("Content-Type", "application/octet-stream")
+        .header("User-Agent", "Sutemi-Race/2.0")
+        .body(payload)
+        .timeout(Duration::from_millis(2200))
+        .send()
+        .await
+    else {
+        return 0;
+    };
+    if !resp.status().is_success() {
+        return 0;
+    }
+    let secs = started.elapsed().as_secs_f64().max(0.02);
+    ((size as f64 * 8.0) / secs) as u64
+}
+
+pub async fn measure_tunnel_upload_bps(proxy_url: &str, sample_bytes: usize) -> u64 {
+    let Ok(proxy) = Proxy::all(proxy_url) else {
+        return 0;
+    };
+    let Ok(client) = Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_millis(2400))
+        .connect_timeout(Duration::from_millis(900))
+        .build()
+    else {
+        return 0;
+    };
+    measure_tunnel_upload_bps_with_client(&client, sample_bytes).await
+}
+
 pub async fn run_ai_trust_radar(
     proxy_url: &str,
     profile_id: Option<i64>,

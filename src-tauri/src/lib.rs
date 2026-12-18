@@ -18,7 +18,7 @@ pub mod wfp_killswitch;
 
 use crate::config_builder::{
     build_singbox_config_with_opts, build_xray_config_with_opts,
-    build_xray_tun_bridge_singbox_config, compute_standby_pool, singbox_supports_tls_fragment,
+    build_xray_tun_bridge_singbox_config, compute_standby_pool,
 };
 use crate::core_manager::{
     build_local_api_client, detect_core_version, generate_session_secret, is_port_bind_error,
@@ -39,7 +39,8 @@ use crate::state::{
     builtin_sources, load_persisted_state, save_persisted_state, write_json_atomic, SutemiPaths,
 };
 use crate::types::{
-    CoreKind, EngineMeta, FullSnapshot, LiveStats, PersistedState, SmartSubMeta, TunnelStatus,
+    CoreCapabilities, CoreKind, EngineMeta, FullSnapshot, LiveStats, PersistedState, SmartSubMeta,
+    TunnelStatus,
 };
 use crate::wfp_killswitch::{KillSwitchConfig, WfpKillSwitch};
 use chrono::Utc;
@@ -447,10 +448,55 @@ impl SharedEngine {
             );
         }
 
-        let sb_supports_frag = singbox_supports_tls_fragment(&singbox_ver);
-        let needs_xray_for_transport = target.requires_xray
-            || bridge_profile.as_ref().map(|b| b.requires_xray).unwrap_or(false);
-        let needs_xray_for_fragment = prefs.leak_guard.dpi_bypass_fragment && !sb_supports_frag;
+        let sb_caps = CoreCapabilities::for_core(CoreKind::SingBox, &singbox_ver);
+        let xr_caps = CoreCapabilities::for_core(CoreKind::Xray, &xray_ver);
+
+        let target_sb_res = sb_caps.supports_profile(
+            &target.protocol,
+            &target.singbox_outbound,
+            target.requires_xray,
+            false,
+        );
+        let bridge_sb_res = bridge_profile
+            .as_ref()
+            .map(|b| {
+                sb_caps.supports_profile(&b.protocol, &b.singbox_outbound, b.requires_xray, false)
+            })
+            .unwrap_or(Ok(()));
+        let target_xr_res = xr_caps.supports_profile(
+            &target.protocol,
+            &target.singbox_outbound,
+            target.requires_xray,
+            false,
+        );
+        let bridge_xr_res = bridge_profile
+            .as_ref()
+            .map(|b| {
+                xr_caps.supports_profile(&b.protocol, &b.singbox_outbound, b.requires_xray, false)
+            })
+            .unwrap_or(Ok(()));
+
+        let needs_xray_for_transport =
+            (target_sb_res.is_err() && target_xr_res.is_ok())
+                || (bridge_sb_res.is_err() && bridge_xr_res.is_ok());
+        let needs_singbox_for_protocol =
+            (target_xr_res.is_err() && target_sb_res.is_ok())
+                || (bridge_xr_res.is_err() && bridge_sb_res.is_ok());
+
+        if let Err(err) = target_sb_res.as_ref().and(target_xr_res.as_ref()) {
+            if target_sb_res.is_err() && target_xr_res.is_err() {
+                return Err(format!(
+                    "Profile '{}' is unsupported by installed cores: {err}",
+                    target.name
+                ));
+            }
+        }
+        if needs_xray_for_transport && needs_singbox_for_protocol {
+            return Err(
+                "Relay bridge mixes protocols requiring sing-box (Hysteria2/TUIC/WireGuard) and xray (XHTTP)."
+                    .into(),
+            );
+        }
 
         if needs_xray_for_transport && xray_bin.is_none() {
             return Err(
@@ -459,8 +505,29 @@ impl SharedEngine {
             );
         }
 
+        if needs_singbox_for_protocol && singbox_bin.is_none() {
+            return Err(format!(
+                "Profile '{}' ({}) requires sing-box.exe in runtime/core/.",
+                target.name, target.protocol
+            ));
+        }
+
+        let needs_xray_for_fragment = prefs.leak_guard.dpi_bypass_fragment
+            && !sb_caps.tls_fragment
+            && !needs_singbox_for_protocol;
+
         let use_xray_engine = match (prefs.core_kind, xray_bin.is_some()) {
             (_, true) if needs_xray_for_transport => true,
+            (CoreKind::Xray, _) if needs_singbox_for_protocol => {
+                push_log(
+                    &self.logs,
+                    format!(
+                        "Auto-selected sing-box core for {} profile '{}' (unsupported by Xray)",
+                        target.protocol, target.name
+                    ),
+                );
+                false
+            }
             (CoreKind::Xray, true) => true,
             (_, true) if needs_xray_for_fragment => {
                 push_log(
@@ -488,7 +555,7 @@ impl SharedEngine {
 
         let mut mixed_port = pick_free_port()?;
         let mut clash_port = pick_free_port()?;
-        let clash_secret = generate_session_secret();
+        let clash_secret = generate_session_secret()?;
         let xray_bridge_cfg_path = self.paths.data_dir.join("runtime-xray-bridge.json");
 
         // Ensure Windows Firewall allows outbound/inbound packets cleanly without popup prompts

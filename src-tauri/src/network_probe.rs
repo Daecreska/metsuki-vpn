@@ -1,4 +1,4 @@
-use crate::ai_radar::{fetch_exit_ip_info, measure_tunnel_speed};
+use crate::ai_radar::{fetch_exit_ip_info, measure_tunnel_speed, measure_tunnel_upload_bps};
 use crate::config_builder::{
     build_probe_singbox_config, build_probe_singbox_config_with_mixed, node_tag, prepare_outbound,
 };
@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
@@ -169,7 +170,7 @@ where
         }
 
         let clash_port = pick_free_port()?;
-        let secret = generate_session_secret();
+        let secret = generate_session_secret()?;
         let probe_cfg_path = paths
             .data_dir
             .join(format!("probe-latency-{}-{batch_idx}.json", std::process::id()));
@@ -383,7 +384,7 @@ where
         }
 
         let clash_port = pick_free_port()?;
-        let secret = generate_session_secret();
+        let secret = generate_session_secret()?;
         let probe_cfg_path = paths
             .data_dir
             .join(format!("probe-import-{}-{batch_idx}.json", std::process::id()));
@@ -498,11 +499,57 @@ where
 }
 
 #[derive(Debug, Clone)]
+pub struct RaceMetrics {
+    pub rtt_median_ms: i64,
+    pub jitter_ms: i64,
+    pub download_bps: u64,
+    pub upload_bps: u64,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct RaceOutcome {
     pub winner_id: i64,
     pub winner_ms: i64,
     pub winner_bps: u64,
-    pub measured: HashMap<i64, (i64, u64)>,
+    pub winner_upload_bps: u64,
+    pub winner_jitter_ms: i64,
+    pub winner_score: f64,
+    pub measured: HashMap<i64, RaceMetrics>,
+}
+
+pub fn compute_rtt_stats(samples: &[i64]) -> (i64, i64) {
+    let mut valid: Vec<i64> = samples.iter().copied().filter(|&v| v > 0).collect();
+    if valid.is_empty() {
+        return (0, 0);
+    }
+    valid.sort_unstable();
+    let mid = valid.len() / 2;
+    let median = if valid.len() % 2 == 1 {
+        valid[mid]
+    } else {
+        (valid[mid - 1] + valid[mid]) / 2
+    };
+    let dev_sum: i64 = valid.iter().map(|&v| (v - median).abs()).sum();
+    let jitter = dev_sum / valid.len() as i64;
+    (median, jitter)
+}
+
+pub fn compute_composite_score(
+    down_bps: u64,
+    up_bps: u64,
+    rtt_median_ms: i64,
+    jitter_ms: i64,
+) -> f64 {
+    let down_mbps = down_bps as f64 / 1_000_000.0;
+    let up_mbps = up_bps as f64 / 1_000_000.0;
+    let eff_mbps = if down_bps > 0 || up_bps > 0 {
+        down_mbps + up_mbps * 0.35
+    } else {
+        0.05
+    };
+    let raw = (eff_mbps * 100.0) / (rtt_median_ms.max(1) as f64 + jitter_ms.max(0) as f64 * 0.5 + 30.0);
+    (raw * 100.0).round() / 100.0
 }
 
 async fn quick_256k_throughput_bps(proxy_url: &str) -> u64 {
@@ -511,7 +558,7 @@ async fn quick_256k_throughput_bps(proxy_url: &str) -> u64 {
     };
     let Ok(client) = Client::builder()
         .proxy(proxy)
-        .timeout(Duration::from_millis(1500))
+        .timeout(Duration::from_millis(1600))
         .connect_timeout(Duration::from_millis(900))
         .build()
     else {
@@ -536,10 +583,11 @@ async fn quick_256k_throughput_bps(proxy_url: &str) -> u64 {
     ((bytes.len() as f64 * 8.0) / secs) as u64
 }
 
-/// Two-stage Connection Racing:
-/// Stage 1: probes top-10 candidates in parallel via ephemeral sing-box Clash API (warm-up + 2nd ping).
-/// Stage 2: takes top-6 live responders and benchmarks a fast 256 KB HTTPS burst through an ephemeral mixed port,
-/// picking the winner by composite `speed_mbps / (latency_ms + 30.0)`.
+/// True parallel Connection Racing via `tokio::task::JoinSet`:
+/// Stage 1: spawns probes across top-10 candidates; opens a 350 ms grace window after the first
+/// healthy responder, collects up to 3 early responders (or until grace expires), and aborts stragglers.
+/// Stage 2: collects 3 additional fast RTT pings (computing RTT median & jitter), plus 256 KB
+/// download + upload burst benchmarks, picking the winner by composite speed/RTT/jitter score.
 pub async fn race_top_candidates(
     singbox_bin: &Path,
     paths: &SutemiPaths,
@@ -561,7 +609,7 @@ pub async fn race_top_candidates(
 
     let clash_port = pick_free_port()?;
     let mixed_port = pick_free_port()?;
-    let secret = generate_session_secret();
+    let secret = generate_session_secret()?;
     let cfg_path = paths
         .data_dir
         .join(format!("probe-race-{}.json", std::process::id()));
@@ -609,65 +657,123 @@ pub async fn race_top_candidates(
         return Err(format!("Connection Racing probe failed: {e}"));
     }
 
-    let sem = Arc::new(Semaphore::new(10));
-    let mut handles = Vec::with_capacity(top.len());
+    let mut join_set: JoinSet<(i64, Option<i64>)> = JoinSet::new();
     for p in &top {
         let pid = p.id;
         let tag = node_tag(pid);
         let cli = client.clone();
         let sec = secret.clone();
-        let permit_sem = Arc::clone(&sem);
         let tok = cancel.clone();
-        handles.push(tokio::spawn(async move {
-            let _permit = permit_sem.acquire_owned().await.ok()?;
-            warm_clash_delay(&cli, clash_port, &sec, &tag, PROBE_DELAY_TIMEOUT_MS, &tok)
-                .await
-                .map(|ms| (pid, ms))
-        }));
+        join_set.spawn(async move {
+            let ms = warm_clash_delay(&cli, clash_port, &sec, &tag, PROBE_DELAY_TIMEOUT_MS, &tok).await;
+            (pid, ms)
+        });
     }
 
     let mut stage1: Vec<(i64, i64)> = Vec::new();
-    for h in handles {
-        if let Ok(Some((pid, ms))) = h.await {
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        if stage1.len() >= 3 {
+            break;
+        }
+        let res = match grace_deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, join_set.join_next()).await {
+                    Ok(Some(item)) => Some(item),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            None => join_set.join_next().await,
+        };
+
+        let Some(joined) = res else {
+            break;
+        };
+        if let Ok((pid, Some(ms))) = joined {
             if ms > 0 {
                 stage1.push((pid, ms));
+                if grace_deadline.is_none() {
+                    grace_deadline =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(350));
+                }
             }
         }
     }
+
+    cancel.cancel();
+    join_set.abort_all();
     stage1.sort_by_key(|&(_, ms)| ms);
 
-    let mut measured: HashMap<i64, (i64, u64)> = HashMap::new();
+    let mut measured: HashMap<i64, RaceMetrics> = HashMap::new();
     for &(pid, ms) in &stage1 {
-        measured.insert(pid, (ms, 0));
+        measured.insert(
+            pid,
+            RaceMetrics {
+                rtt_median_ms: ms,
+                jitter_ms: 0,
+                download_bps: 0,
+                upload_bps: 0,
+                score: compute_composite_score(0, 0, ms, 0),
+            },
+        );
     }
 
     let proxy_url = format!("http://127.0.0.1:{mixed_port}");
-    let mut best: Option<(i64, i64, u64, f64)> = None;
+    let mut best: Option<(i64, RaceMetrics)> = None;
 
-    for &(pid, rtt_ms) in stage1.iter().take(6) {
+    for &(pid, initial_ms) in stage1.iter().take(3) {
         let tag = node_tag(pid);
-        let bps = if clash_switch_selector(&client, clash_port, &secret, "Probe-Select", &tag)
+        let mut rtt_samples = vec![initial_ms];
+        for _ in 0..3 {
+            if let Ok(ms) = clash_test_delay(
+                &client,
+                clash_port,
+                &secret,
+                &tag,
+                DELAY_TEST_URL,
+                PROBE_DELAY_TIMEOUT_MS,
+            )
+            .await
+            {
+                if ms > 0 {
+                    rtt_samples.push(ms);
+                }
+            }
+        }
+        let (rtt_median_ms, jitter_ms) = compute_rtt_stats(&rtt_samples);
+
+        let (down_bps, up_bps) = if clash_switch_selector(&client, clash_port, &secret, "Probe-Select", &tag)
             .await
             .is_ok()
         {
-            quick_256k_throughput_bps(&proxy_url).await
+            let d = quick_256k_throughput_bps(&proxy_url).await;
+            let u = measure_tunnel_upload_bps(&proxy_url, 262_144).await;
+            (d, u)
         } else {
-            0
+            (0, 0)
         };
-        measured.insert(pid, (rtt_ms, bps));
 
-        let speed_mbps = if bps > 0 {
-            bps as f64 / 1_000_000.0
-        } else {
-            0.05
+        let score = compute_composite_score(down_bps, up_bps, rtt_median_ms, jitter_ms);
+        let metrics = RaceMetrics {
+            rtt_median_ms,
+            jitter_ms,
+            download_bps: down_bps,
+            upload_bps: up_bps,
+            score,
         };
-        let score = speed_mbps / (rtt_ms as f64 + 30.0);
-        match best {
-            Some((_, _, _, best_score)) if score > best_score => {
-                best = Some((pid, rtt_ms, bps, score));
+        measured.insert(pid, metrics.clone());
+
+        match &best {
+            Some((_, best_m)) if metrics.score > best_m.score => {
+                best = Some((pid, metrics));
             }
             None => {
-                best = Some((pid, rtt_ms, bps, score));
+                best = Some((pid, metrics));
             }
             _ => {}
         }
@@ -676,13 +782,16 @@ pub async fn race_top_candidates(
     probe_core.stop().await;
     let _ = std::fs::remove_file(&cfg_path);
 
-    let (winner_id, winner_ms, winner_bps, _) =
-        best.ok_or_else(|| "None of the top 10 servers responded during Connection Racing".to_string())?;
+    let (winner_id, winner_metrics) = best
+        .ok_or_else(|| "None of the top 10 servers responded during Connection Racing".to_string())?;
 
     Ok(RaceOutcome {
         winner_id,
-        winner_ms,
-        winner_bps,
+        winner_ms: winner_metrics.rtt_median_ms,
+        winner_bps: winner_metrics.download_bps,
+        winner_upload_bps: winner_metrics.upload_bps,
+        winner_jitter_ms: winner_metrics.jitter_ms,
+        winner_score: winner_metrics.score,
         measured,
     })
 }
@@ -716,7 +825,7 @@ where
 
     let mixed_port = pick_free_port()?;
     let clash_port = pick_free_port()?;
-    let secret = generate_session_secret();
+    let secret = generate_session_secret()?;
     let cfg_path = paths
         .data_dir
         .join(format!("probe-speed-ip-{}.json", std::process::id()));
@@ -904,4 +1013,20 @@ where
     });
 
     Ok((outcomes, cancelled))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtt_stats_and_composite_score_rank_low_jitter_fast_nodes_higher() {
+        let (med, jit) = compute_rtt_stats(&[42, 48, 44, 120]);
+        assert_eq!(med, 46);
+        assert!(jit > 0);
+
+        let stable_fast = compute_composite_score(80_000_000, 30_000_000, 35, 3);
+        let jittery_slow = compute_composite_score(20_000_000, 5_000_000, 90, 45);
+        assert!(stable_fast > jittery_slow);
+    }
 }

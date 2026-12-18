@@ -143,6 +143,7 @@ const state = {
     multiplexEnabled: false,
     relayBridgeProfileId: null,
     tunMtu: null,
+    failoverMode: 'graceful',
     leakGuard: {
       forceDoh: true,
       dohUrl: 'https://1.1.1.1/dns-query',
@@ -715,7 +716,61 @@ function parseSingleUri(rawLine) {
     });
   }
 
+  if (/^(?:wg|wireguard):\/\//i.test(line)) {
+    const u = parseUrlLoose(line.replace(/^(?:wg|wireguard):\/\//i, 'https://'));
+    if (!u || !u.hostname) return null;
+    const port = Number(u.port) || 51820;
+    const privKey = safeDecode(u.username);
+    const pubKey = u.searchParams.get('publickey') || u.searchParams.get('pubkey') || '';
+    if (!privKey || !pubKey) return null;
+    const { name, country } = cleanNameAndCountry(u.hash ? u.hash.slice(1) : '', 'WIREGUARD', u.hostname);
+    return makeNodeObj({
+      name,
+      country,
+      type: 'WIREGUARD',
+      address: u.hostname,
+      port,
+      sni: u.hostname,
+      insecure: false,
+      dedupKey: `wireguard|${u.hostname.toLowerCase()}|${port}|${pubKey}`,
+    });
+  }
+
   return null;
+}
+
+function parseWireguardIni(text) {
+  const s = String(text || '');
+  if (!/\[interface\]/i.test(s) || !/\[peer\]/i.test(s)) return null;
+  let privKey = '';
+  let pubKey = '';
+  let endpoint = '';
+  for (const rawLine of s.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const k = line.slice(0, eq).trim().toLowerCase();
+    const v = line.slice(eq + 1).trim();
+    if (k === 'privatekey') privKey = v;
+    else if (k === 'publickey') pubKey = v;
+    else if (k === 'endpoint') endpoint = v;
+  }
+  const m = endpoint.match(/^\[?([^\]]+)\]?:(\d+)$/);
+  if (!privKey || !pubKey || !m) return null;
+  const host = m[1].trim();
+  const port = Number(m[2]) || 51820;
+  const { name, country } = cleanNameAndCountry('', 'WIREGUARD', host);
+  return makeNodeObj({
+    name,
+    country,
+    type: 'WIREGUARD',
+    address: host,
+    port,
+    sni: host,
+    insecure: false,
+    dedupKey: `wireguard|${host.toLowerCase()}|${port}|${pubKey}`,
+  });
 }
 
 function parseSingboxJsonOutbounds(text) {
@@ -855,6 +910,10 @@ function parseSubscriptionPayload(raw) {
   if (!parsed.length && /\bproxies\s*:/i.test(nonCommentBody)) {
     parsed = parseClashYaml(nonCommentBody);
   }
+  if (!parsed.length && /\[interface\]/i.test(nonCommentBody) && /\[peer\]/i.test(nonCommentBody)) {
+    const wgNode = parseWireguardIni(nonCommentBody);
+    if (wgNode) parsed = [wgNode];
+  }
   if (!parsed.length) {
     let scanText = nonCommentBody;
     if (!scanText.includes('://')) {
@@ -863,7 +922,10 @@ function parseSubscriptionPayload(raw) {
         const decTrim = dec.replace(/^\uFEFF/, '').trim();
         if (decTrim.startsWith('{')) parsed = parseSingboxJsonOutbounds(decTrim);
         else if (/\bproxies\s*:/i.test(decTrim)) parsed = parseClashYaml(decTrim);
-        else if (decTrim.includes('://')) scanText = decTrim;
+        else if (/\[interface\]/i.test(decTrim) && /\[peer\]/i.test(decTrim)) {
+          const wgNode = parseWireguardIni(decTrim);
+          if (wgNode) parsed = [wgNode];
+        } else if (decTrim.includes('://')) scanText = decTrim;
       }
     }
     if (!parsed.length) {
@@ -1002,7 +1064,11 @@ async function fastFilterNodes(nodes, fastFilter, strictTls) {
     if (deduped.length >= SMART_FILTER_PROBE_POOL) break;
   }
 
+  const isUdpQuic = n => ['HY2', 'TUIC', 'WIREGUARD'].includes(String(n.type || '').toUpperCase());
   const probed = await runPoolConcurrent(deduped, 48, async node => {
+    if (isUdpQuic(node)) {
+      return { node, ms: 0 };
+    }
     const ms = await probeTcp(node.address, node.port, FAST_PROBE_TIMEOUT_MS);
     if (ms !== null && ms > 0) {
       return { node, ms };
@@ -1012,7 +1078,7 @@ async function fastFilterNodes(nodes, fastFilter, strictTls) {
 
   const alive = probed
     .filter(Boolean)
-    .sort((a, b) => (a.ms - b.ms) || (nodePriorityScore(b.node) - nodePriorityScore(a.node)));
+    .sort((a, b) => ((a.ms || 90) - (b.ms || 90)) || (nodePriorityScore(b.node) - nodePriorityScore(a.node)));
 
   if (!fastFilter) {
     const kept = alive.filter(item => item.ms <= UNFILTERED_MAX_MS).slice(0, SMART_FILTER_KEEP);
@@ -1190,10 +1256,10 @@ async function runRealNetworkDoctorPreview() {
       },
       {
         id: 'udp',
-        title: 'UDP / STUN Reachability',
+        title: 'UDP / STUN / QUIC Reachability',
         status: 'ok',
-        summary: 'UDP/STUN ready for Hysteria2 & TUIC',
-        detail: 'STUN binding probe verified low-latency UDP traversal for QUIC transports.',
+        summary: 'STUN & QUIC UDP:443 ready for Hysteria2, TUIC & WireGuard',
+        detail: 'RFC 5389 STUN and RFC 9000 QUIC UDP:443 probes verified UDP traversal.',
         latencyMs: 24,
       },
       {
@@ -1875,6 +1941,9 @@ async function handleApi(req, res, urlPath) {
       }
       if (typeof body.tunMtu === 'number') {
         state.preferences.tunMtu = Math.max(1280, Math.min(9000, Math.round(body.tunMtu)));
+      }
+      if (typeof body.failoverMode === 'string') {
+        state.preferences.failoverMode = body.failoverMode === 'aggressive' ? 'aggressive' : 'graceful';
       }
       pushLog('Updated Sutemi advanced routing & transport preferences');
       return sendJson(res, 200, emitState());

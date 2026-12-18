@@ -229,6 +229,8 @@ pub fn load_persisted_state(paths: &SutemiPaths) -> PersistedState {
     }
     state.preferences.routing_mode =
         crate::types::normalize_routing_mode(&state.preferences.routing_mode);
+    state.preferences.failover_mode =
+        crate::types::normalize_failover_mode(&state.preferences.failover_mode);
     if state.preferences.leak_guard.fragment_length.trim().is_empty() {
         state.preferences.leak_guard.fragment_length = "100-200".to_string();
     }

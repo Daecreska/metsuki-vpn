@@ -144,7 +144,7 @@
     </div>
 
     <div class="import-bar">
-      <input type="text" id="importInput" class="text-input" placeholder="Paste vless://, vmess://, trojan://, ss://, hy2://, tuic:// or subscription URL...">
+      <input type="text" id="importInput" class="text-input" placeholder="Paste vless://, vmess://, trojan://, ss://, hy2://, tuic://, wg:// or subscription URL...">
       <button class="primary-btn" id="importSubmitBtn" type="button">Add</button>
       <button class="soft-btn" id="pasteBtn" type="button">Paste clipboard</button>
     </div>
@@ -198,7 +198,7 @@
     </div>
 
     <div class="filter-bar">
-      <input type="text" id="searchInput" class="search-input" placeholder="Search servers (NL, DE, FI, REALITY, HY2...)">
+      <input type="text" id="searchInput" class="search-input" placeholder="Search servers (NL, DE, FI, REALITY, HY2, WG...)">
     </div>
 
     <div class="bulk-bar" id="bulkBar">
@@ -309,6 +309,17 @@
           <button class="soft-btn small active" data-routing="global" type="button">Global</button>
           <button class="soft-btn small" data-routing="smart_bypass" type="button">Smart Bypass</button>
           <button class="soft-btn small" data-routing="ai_only" type="button">AI-Only</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div>
+          <strong>Failover Mode</strong>
+          <span>Graceful keeps active flows; Aggressive resets stale sockets on switch</span>
+        </div>
+        <div class="core-switch" id="failoverModeSeg">
+          <button class="soft-btn small active" data-failover="graceful" type="button">Graceful</button>
+          <button class="soft-btn small" data-failover="aggressive" type="button">Aggressive</button>
         </div>
       </div>
 

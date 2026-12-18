@@ -103,6 +103,7 @@
           dpiBypassFragment: opts.dpiBypassFragment ?? null,
           killSwitchStrict: opts.killSwitchStrict ?? null,
           tunMtu: opts.tunMtu ?? null,
+          failoverMode: opts.failoverMode ?? null,
         }),
       toggleKillSwitch: (enabled) => invokeCmd('app_toggle_kill_switch', { enabled: Boolean(enabled) }),
       installHelperService: () => invokeCmd('app_install_helper_service'),

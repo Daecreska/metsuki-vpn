@@ -26,6 +26,123 @@ impl CoreKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreCapabilities {
+    pub kind: CoreKind,
+    pub version: String,
+    pub vless: bool,
+    pub reality: bool,
+    pub vision: bool,
+    pub xhttp: bool,
+    pub hysteria2: bool,
+    pub tuic: bool,
+    pub wireguard: bool,
+    pub tun: bool,
+    pub clash_api: bool,
+    pub tls_fragment: bool,
+    pub automatic_failover: bool,
+}
+
+impl CoreCapabilities {
+    pub fn for_core(kind: CoreKind, version: &str) -> Self {
+        let minor = parse_semver_minor(version);
+        match kind {
+            CoreKind::SingBox => {
+                // sing-box added native outbound TLS fragment in 1.12.0; 1.11.x uses Xray or lacks tls fragment
+                let has_native_fragment = minor.map(|(maj, min)| maj > 1 || (maj == 1 && min >= 12)).unwrap_or(false);
+                Self {
+                    kind,
+                    version: version.to_string(),
+                    vless: true,
+                    reality: true,
+                    vision: true,
+                    xhttp: false,
+                    hysteria2: true,
+                    tuic: true,
+                    wireguard: true,
+                    tun: true,
+                    clash_api: true,
+                    tls_fragment: has_native_fragment,
+                    automatic_failover: true,
+                }
+            }
+            CoreKind::Xray => Self {
+                kind,
+                version: version.to_string(),
+                vless: true,
+                reality: true,
+                vision: true,
+                xhttp: true,
+                hysteria2: false,
+                tuic: false,
+                wireguard: false,
+                tun: false,
+                clash_api: false,
+                tls_fragment: true,
+                automatic_failover: true,
+            },
+        }
+    }
+
+    pub fn supports_profile(
+        &self,
+        protocol: &str,
+        outbound: &Value,
+        requires_xray: bool,
+        dpi_fragment: bool,
+    ) -> Result<(), String> {
+        let proto = protocol.trim().to_ascii_lowercase();
+        let transport_type = outbound
+            .get("transport")
+            .and_then(|t| t.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        if proto == "hysteria2" || proto == "hy2" {
+            if !self.hysteria2 {
+                return Err(format!("{} does not support Hysteria2", self.kind.as_str()));
+            }
+        } else if proto == "tuic" {
+            if !self.tuic {
+                return Err(format!("{} does not support TUIC", self.kind.as_str()));
+            }
+        } else if proto == "wireguard" || proto == "wg" {
+            if !self.wireguard {
+                return Err(format!("{} does not support WireGuard", self.kind.as_str()));
+            }
+        }
+
+        if (transport_type == "xhttp" || transport_type == "splithttp" || requires_xray) && !self.xhttp {
+            return Err(format!("{} does not support XHTTP/splithttp transport", self.kind.as_str()));
+        }
+
+        if dpi_fragment && !self.tls_fragment {
+            return Err(format!(
+                "{} ({}) does not support native TLS Fragment",
+                self.kind.as_str(),
+                self.version
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+fn parse_semver_minor(version: &str) -> Option<(u32, u32)> {
+    for token in version.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let mut parts = token.split('.').filter(|s| !s.is_empty());
+        if let (Some(maj_s), Some(min_s)) = (parts.next(), parts.next()) {
+            if let (Ok(maj), Ok(min)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) {
+                return Some((maj, min));
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AiStatus {
@@ -86,6 +203,12 @@ pub struct ServerProfile {
     pub down_mbps: Option<u32>,
     #[serde(default)]
     pub requires_xray: bool,
+    #[serde(default)]
+    pub rtt_median_ms: Option<i64>,
+    #[serde(default)]
+    pub jitter_ms: Option<i64>,
+    #[serde(default)]
+    pub score: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +317,8 @@ pub struct AppPreferences {
     pub relay_bridge_profile_id: Option<i64>,
     #[serde(default)]
     pub tun_mtu: Option<u16>,
+    #[serde(default = "default_failover_mode")]
+    pub failover_mode: String,
 }
 
 fn default_mode() -> String {
@@ -204,11 +329,22 @@ fn default_routing_mode() -> String {
     "global".to_string()
 }
 
+fn default_failover_mode() -> String {
+    "graceful".to_string()
+}
+
 pub fn normalize_routing_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "smart_bypass" | "smart-bypass" | "bypass" => "smart_bypass".to_string(),
         "ai_only" | "ai-only" | "ai" => "ai_only".to_string(),
         _ => "global".to_string(),
+    }
+}
+
+pub fn normalize_failover_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "aggressive" | "fast" | "immediate" => "aggressive".to_string(),
+        _ => "graceful".to_string(),
     }
 }
 
@@ -225,6 +361,7 @@ impl Default for AppPreferences {
             multiplex_enabled: false,
             relay_bridge_profile_id: None,
             tun_mtu: None,
+            failover_mode: default_failover_mode(),
         }
     }
 }
@@ -482,4 +619,33 @@ pub struct WindowsProxyInspection {
     pub auto_config_url: String,
     pub stuck_loopback: bool,
     pub stale_backup_present: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn core_capabilities_matrix_enforces_protocol_limits() {
+        let sb_111 = CoreCapabilities::for_core(CoreKind::SingBox, "sing-box version 1.11.15");
+        assert!(sb_111.hysteria2);
+        assert!(sb_111.tuic);
+        assert!(sb_111.wireguard);
+        assert!(!sb_111.xhttp);
+        assert!(!sb_111.tls_fragment);
+        assert!(sb_111.supports_profile("wireguard", &json!({}), false, false).is_ok());
+        assert!(sb_111.supports_profile("vless", &json!({"transport":{"type":"xhttp"}}), true, false).is_err());
+
+        let sb_112 = CoreCapabilities::for_core(CoreKind::SingBox, "sing-box version 1.12.0");
+        assert!(sb_112.tls_fragment);
+
+        let xray = CoreCapabilities::for_core(CoreKind::Xray, "Xray 25.1.1");
+        assert!(xray.xhttp);
+        assert!(xray.tls_fragment);
+        assert!(!xray.hysteria2);
+        assert!(!xray.wireguard);
+        assert!(xray.supports_profile("wireguard", &json!({}), false, false).is_err());
+        assert!(xray.supports_profile("vless", &json!({"transport":{"type":"xhttp"}}), true, true).is_ok());
+    }
 }

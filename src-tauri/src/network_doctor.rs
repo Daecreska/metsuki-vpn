@@ -100,6 +100,107 @@ pub fn is_valid_stun_binding_response(buf: &[u8], expected_tx: &[u8; 12]) -> boo
         && buf[8..20] == expected_tx[..]
 }
 
+/// Builds a minimal RFC 9000 Long Header packet (>= 1200 bytes) for live UDP:443 QUIC reachability testing.
+pub fn build_quic_initial_packet(dcid: [u8; 8], scid: [u8; 8], version: u32) -> Vec<u8> {
+    let total_len = 1200usize;
+    let mut pkt = vec![0u8; total_len];
+    // Long Header (0x80) | Fixed Bit (0x40) | Initial (0x00) | 1-byte PN
+    pkt[0] = 0xC0;
+    pkt[1..5].copy_from_slice(&version.to_be_bytes());
+    pkt[5] = dcid.len() as u8;
+    pkt[6..14].copy_from_slice(&dcid);
+    pkt[14] = scid.len() as u8;
+    pkt[15..23].copy_from_slice(&scid);
+    // Token length = 0 (1-byte varint) at index 23
+    pkt[23] = 0x00;
+    // Remaining payload length after Length varint (2 bytes at 24..26): 1200 - 26 = 1174
+    let payload_len = (total_len - 26) as u16;
+    let len_varint = 0x4000u16 | payload_len;
+    pkt[24..26].copy_from_slice(&len_varint.to_be_bytes());
+    pkt
+}
+
+pub fn is_valid_quic_response(buf: &[u8], expected_scid: &[u8; 8]) -> bool {
+    if buf.len() < 11 {
+        return false;
+    }
+    if (buf[0] & 0x80) == 0 {
+        return false;
+    }
+    let version = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let dcid_len = buf[5] as usize;
+    if 6 + dcid_len > buf.len() {
+        return false;
+    }
+    if version == 0 {
+        // Version Negotiation MUST echo the client's SCID in its DCID and include QUIC v1 (0x00000001)
+        let dcid_match = dcid_len == expected_scid.len() && &buf[6..6 + dcid_len] == expected_scid;
+        if !dcid_match {
+            return false;
+        }
+        let scid_len_idx = 6 + dcid_len;
+        if scid_len_idx >= buf.len() {
+            return false;
+        }
+        let scid_len = buf[scid_len_idx] as usize;
+        let versions_start = scid_len_idx + 1 + scid_len;
+        if versions_start + 4 > buf.len() {
+            return false;
+        }
+        return buf[versions_start..]
+            .chunks_exact(4)
+            .any(|v| v == [0x00, 0x00, 0x00, 0x01]);
+    }
+    version == 0x0000_0001
+}
+
+async fn probe_quic_udp443(socket: &UdpSocket) -> Option<(&'static str, u64)> {
+    let mut ids = [0u8; 16];
+    if getrandom::getrandom(&mut ids).is_err() {
+        let now = Utc::now().timestamp_nanos_opt().unwrap_or(1) as u64;
+        ids[..8].copy_from_slice(&now.to_le_bytes());
+        ids[8..16].copy_from_slice(&(!now).to_le_bytes());
+    }
+    let mut dcid = [0u8; 8];
+    let mut scid = [0u8; 8];
+    dcid.copy_from_slice(&ids[..8]);
+    scid.copy_from_slice(&ids[8..16]);
+
+    // Using RFC 9000 GREASE version triggers deterministic Version Negotiation on UDP:443
+    // with QUIC v1 in supported versions without requiring HKDF-encrypted Initial payload.
+    let packet = build_quic_initial_packet(dcid, scid, 0x0A0A_0A0A);
+
+    let quic_targets = [
+        ("1.1.1.1:443", "Cloudflare QUIC:443"),
+        ("cloudflare.com:443", "Cloudflare Domain QUIC:443"),
+    ];
+
+    let started = Instant::now();
+    for (addr, label) in quic_targets {
+        let resolved = match timeout(Duration::from_millis(1200), tokio::net::lookup_host(addr)).await
+        {
+            Ok(Ok(mut addrs)) => addrs.find(|a| a.is_ipv4()),
+            _ => None,
+        };
+        let Some(target_sock) = resolved else {
+            continue;
+        };
+        if socket.send_to(&packet, target_sock).await.is_err() {
+            continue;
+        }
+        let mut recv_buf = [0u8; 1500];
+        if let Ok(Ok((len, _))) =
+            timeout(Duration::from_millis(1500), socket.recv_from(&mut recv_buf)).await
+        {
+            if is_valid_quic_response(&recv_buf[..len], &scid) {
+                let ms = started.elapsed().as_millis().max(1) as u64;
+                return Some((label, ms));
+            }
+        }
+    }
+    None
+}
+
 async fn check_udp_quic() -> (DoctorCheckItem, bool) {
     let socket = match UdpSocket::bind("0.0.0.0:0").await {
         Ok(s) => s,
@@ -107,7 +208,7 @@ async fn check_udp_quic() -> (DoctorCheckItem, bool) {
             return (
                 DoctorCheckItem {
                     id: "udp".into(),
-                    title: "UDP / STUN Reachability".into(),
+                    title: "UDP / STUN & QUIC (443)".into(),
                     status: "warn".into(),
                     summary: "UDP socket bind error".into(),
                     detail: format!("Cannot bind local UDP socket: {e}"),
@@ -131,7 +232,7 @@ async fn check_udp_quic() -> (DoctorCheckItem, bool) {
     ];
 
     let started = Instant::now();
-    let mut matched_label: Option<&str> = None;
+    let mut stun_label: Option<&str> = None;
 
     for (addr, label) in stun_targets {
         let resolved = match timeout(Duration::from_millis(1200), tokio::net::lookup_host(addr)).await
@@ -150,38 +251,71 @@ async fn check_udp_quic() -> (DoctorCheckItem, bool) {
             timeout(Duration::from_millis(1500), socket.recv_from(&mut recv_buf)).await
         {
             if is_valid_stun_binding_response(&recv_buf[..len], &tx_id) {
-                matched_label = Some(label);
+                stun_label = Some(label);
                 break;
             }
         }
     }
+    let stun_ms = started.elapsed().as_millis().max(1) as u64;
 
-    let ms = started.elapsed().as_millis().max(1) as u64;
+    let quic_socket = UdpSocket::bind("0.0.0.0:0").await.ok();
+    let quic_result = if let Some(qs) = quic_socket {
+        probe_quic_udp443(&qs).await
+    } else {
+        None
+    };
 
-    if let Some(label) = matched_label {
-        (
+    match (stun_label, quic_result) {
+        (Some(s_lbl), Some((q_lbl, q_ms))) => (
             DoctorCheckItem {
                 id: "udp".into(),
-                title: "UDP / STUN Reachability".into(),
+                title: "UDP / STUN & QUIC (443)".into(),
                 status: "ok".into(),
-                summary: format!("UDP open via {label} ({ms} ms)"),
-                detail: "RFC 5389 STUN Binding handshake succeeded. Hysteria2 & TUIC UDP transport are reachable.".into(),
-                latency_ms: Some(ms),
+                summary: format!("STUN OK ({stun_ms} ms), QUIC UDP:443 OK ({q_ms} ms)"),
+                detail: format!(
+                    "{s_lbl} (UDP 3478/19302) and {q_lbl} (RFC 9000 UDP:443) succeeded. Hysteria2, TUIC, and WireGuard are reachable."
+                ),
+                latency_ms: Some(q_ms.min(stun_ms)),
             },
             false,
-        )
-    } else {
-        (
+        ),
+        (Some(s_lbl), None) => (
             DoctorCheckItem {
                 id: "udp".into(),
-                title: "UDP / STUN Reachability".into(),
+                title: "UDP / STUN & QUIC (443)".into(),
                 status: "warn".into(),
-                summary: "UDP/STUN throttled or blocked".into(),
-                detail: "ISP dropped RFC 5389 STUN probes (3478/19302). Prefer VLESS-Reality over TCP:443.".into(),
+                summary: "STUN OK, QUIC UDP:443 filtered — prefer VLESS-Reality TCP".into(),
+                detail: format!(
+                    "{s_lbl} (UDP 3478/19302) succeeded, but QUIC UDP:443 did not respond. ISP may throttle/drop QUIC:443; prefer VLESS-Reality TCP:443."
+                ),
+                latency_ms: Some(stun_ms),
+            },
+            true,
+        ),
+        (None, Some((q_lbl, q_ms))) => (
+            DoctorCheckItem {
+                id: "udp".into(),
+                title: "UDP / STUN & QUIC (443)".into(),
+                status: "warn".into(),
+                summary: format!("QUIC UDP:443 OK ({q_ms} ms), STUN blocked"),
+                detail: format!(
+                    "{q_lbl} responded on UDP:443, while STUN (UDP 3478/19302) was blocked."
+                ),
+                latency_ms: Some(q_ms),
+            },
+            false,
+        ),
+        (None, None) => (
+            DoctorCheckItem {
+                id: "udp".into(),
+                title: "UDP / STUN & QUIC (443)".into(),
+                status: "warn".into(),
+                summary: "STUN & QUIC UDP:443 blocked — prefer VLESS-Reality TCP".into(),
+                detail: "ISP dropped both RFC 5389 STUN (3478/19302) and RFC 9000 QUIC (UDP:443). Prefer VLESS-Reality over TCP:443.".into(),
                 latency_ms: None,
             },
             true,
-        )
+        ),
     }
 }
 
@@ -523,5 +657,29 @@ mod tests {
         let wrong_tx = [9u8; 12];
         assert!(!is_valid_stun_binding_response(&resp, &wrong_tx));
         assert!(!is_valid_stun_binding_response(&resp[..12], &tx));
+    }
+
+    #[test]
+    fn quic_initial_packet_meets_rfc9000_min_size_and_validates_vn_reply() {
+        let dcid = [1, 2, 3, 4, 5, 6, 7, 8];
+        let scid = [9, 8, 7, 6, 5, 4, 3, 2];
+        let pkt = build_quic_initial_packet(dcid, scid, 0x0000_0001);
+        assert_eq!(pkt.len(), 1200);
+        assert_eq!(pkt[0] & 0xC0, 0xC0);
+        assert_eq!(&pkt[1..5], &[0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(pkt[5], 8);
+        assert_eq!(&pkt[6..14], &dcid);
+
+        // Simulated Version Negotiation response echoing scid into dcid + offering v1
+        let mut vn = vec![0x80, 0, 0, 0, 0, 8];
+        vn.extend_from_slice(&scid);
+        vn.push(8);
+        vn.extend_from_slice(&dcid);
+        vn.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        assert!(is_valid_quic_response(&vn, &scid));
+
+        let bad_scid = [0u8; 8];
+        assert!(!is_valid_quic_response(&vn, &bad_scid));
+        assert!(!is_valid_quic_response(&[0x40, 0, 0, 0, 1], &scid));
     }
 }

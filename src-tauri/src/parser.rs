@@ -1112,6 +1112,303 @@ fn parse_tuic(uri: &str) -> Option<ParsedNode> {
     })
 }
 
+fn clamp_wireguard_mtu(raw: u64) -> u16 {
+    (raw as u16).clamp(1280, 1420)
+}
+
+fn parse_wireguard_reserved(raw: &str) -> Option<[u8; 3]> {
+    let trimmed = raw.trim().trim_matches(|c| c == '[' || c == ']');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed
+        .split([',', ' ', ';'])
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() == 3 {
+        if let (Ok(a), Ok(b), Ok(c)) = (
+            parts[0].parse::<u8>(),
+            parts[1].parse::<u8>(),
+            parts[2].parse::<u8>(),
+        ) {
+            return Some([a, b, c]);
+        }
+    }
+    let decoded = STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+        .ok()?;
+    if decoded.len() == 3 {
+        Some([decoded[0], decoded[1], decoded[2]])
+    } else {
+        None
+    }
+}
+
+fn normalize_wg_local_addresses(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw.split([',', ';']) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains('/') {
+            out.push(trimmed.to_string());
+        } else if trimmed.contains(':') {
+            out.push(format!("{trimmed}/128"));
+        } else {
+            out.push(format!("{trimmed}/32"));
+        }
+    }
+    if out.is_empty() {
+        out.push("10.0.0.2/32".to_string());
+    }
+    out
+}
+
+fn parse_wg_endpoint(raw: &str) -> Option<(String, u16)> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let url = Url::parse(&format!("http://{clean}")).ok()?;
+    let host = url.host_str()?.trim_matches(|c| c == '[' || c == ']').to_string();
+    let port = url.port()?;
+    if port == 0 || host.is_empty() || is_blocked_host(&host) {
+        return None;
+    }
+    Some((host, port))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_wireguard_node(
+    host: String,
+    port: u16,
+    private_key: String,
+    peer_public_key: String,
+    local_addresses: Vec<String>,
+    preshared_key: String,
+    reserved: Option<[u8; 3]>,
+    mtu: Option<u16>,
+    raw_label: Option<&str>,
+    raw_uri: String,
+) -> Option<ParsedNode> {
+    if port == 0
+        || host.is_empty()
+        || is_blocked_host(&host)
+        || private_key.trim().is_empty()
+        || peer_public_key.trim().is_empty()
+    {
+        return None;
+    }
+    let safe_mtu = mtu.map(|m| m.clamp(1280, 1420)).unwrap_or(1408);
+    let mut out = Map::new();
+    out.insert("type".into(), json!("wireguard"));
+    out.insert("server".into(), json!(host));
+    out.insert("server_port".into(), json!(port));
+    out.insert("local_address".into(), json!(local_addresses));
+    out.insert("private_key".into(), json!(private_key.trim()));
+    out.insert("peer_public_key".into(), json!(peer_public_key.trim()));
+    if !preshared_key.trim().is_empty() {
+        out.insert("pre_shared_key".into(), json!(preshared_key.trim()));
+    }
+    if let Some(res) = reserved {
+        out.insert("reserved".into(), json!(res));
+    }
+    out.insert("mtu".into(), json!(safe_mtu));
+
+    let (name, country) = clean_name_and_country(raw_label, "WIREGUARD", &host);
+    Some(ParsedNode {
+        name,
+        protocol: "WIREGUARD".to_string(),
+        address: host.clone(),
+        port,
+        raw_uri,
+        singbox_outbound: Value::Object(out),
+        sni: String::new(),
+        insecure: false,
+        dedup_key: format!("wireguard|{host}|{port}|{}", peer_public_key.trim()),
+        country,
+        up_mbps: None,
+        down_mbps: None,
+        requires_xray: false,
+    })
+}
+
+fn parse_wireguard_uri(uri: &str) -> Option<ParsedNode> {
+    let url = parse_url_loose(uri)?;
+    let host = url.host_str()?.trim_matches(|c| c == '[' || c == ']').to_string();
+    let port = url.port().unwrap_or(51820);
+    let q = query_map(&url);
+
+    let private_key = q
+        .get("privatekey")
+        .or_else(|| q.get("private_key"))
+        .or_else(|| q.get("secretkey"))
+        .map(|s| percent_decode(s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| percent_decode(url.username()));
+    let peer_public_key = q
+        .get("publickey")
+        .or_else(|| q.get("public_key"))
+        .or_else(|| q.get("peer_public_key"))
+        .or_else(|| q.get("pbk"))
+        .map(|s| percent_decode(s))
+        .unwrap_or_default();
+    let psk = q
+        .get("psk")
+        .or_else(|| q.get("presharedkey"))
+        .or_else(|| q.get("pre_shared_key"))
+        .map(|s| percent_decode(s))
+        .unwrap_or_default();
+    let local_raw = q
+        .get("address")
+        .or_else(|| q.get("local_address"))
+        .or_else(|| q.get("ip"))
+        .map(|s| percent_decode(s))
+        .unwrap_or_default();
+    let reserved = q
+        .get("reserved")
+        .or_else(|| q.get("client_id"))
+        .and_then(|s| parse_wireguard_reserved(&percent_decode(s)));
+    let mtu = q
+        .get("mtu")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(clamp_wireguard_mtu);
+
+    build_wireguard_node(
+        host,
+        port,
+        private_key,
+        peer_public_key,
+        normalize_wg_local_addresses(&local_raw),
+        psk,
+        reserved,
+        mtu,
+        url.fragment(),
+        uri.to_string(),
+    )
+}
+
+pub fn parse_wireguard_ini(text: &str) -> Vec<ParsedNode> {
+    let mut nodes = Vec::new();
+    let mut section = String::new();
+    let mut private_key = String::new();
+    let mut address = String::new();
+    let mut mtu: Option<u16> = None;
+    let mut peer_public_key = String::new();
+    let mut preshared_key = String::new();
+    let mut endpoint = String::new();
+    let mut reserved: Option<[u8; 3]> = None;
+    let mut raw_label: Option<String> = None;
+
+    let flush_peer = |nodes: &mut Vec<ParsedNode>,
+                      private_key: &str,
+                      address: &str,
+                      mtu: Option<u16>,
+                      peer_public_key: &mut String,
+                      preshared_key: &mut String,
+                      endpoint: &mut String,
+                      reserved: &mut Option<[u8; 3]>,
+                      raw_label: &Option<String>| {
+        if !peer_public_key.is_empty() && !endpoint.is_empty() && !private_key.is_empty() {
+            if let Some((host, port)) = parse_wg_endpoint(endpoint) {
+                if let Some(node) = build_wireguard_node(
+                    host,
+                    port,
+                    private_key.to_string(),
+                    peer_public_key.clone(),
+                    normalize_wg_local_addresses(address),
+                    preshared_key.clone(),
+                    *reserved,
+                    mtu,
+                    raw_label.as_deref(),
+                    String::new(),
+                ) {
+                    nodes.push(node);
+                }
+            }
+        }
+        peer_public_key.clear();
+        preshared_key.clear();
+        endpoint.clear();
+        *reserved = None;
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(comment) = trimmed.strip_prefix('#').or_else(|| trimmed.strip_prefix(';')) {
+            let c = comment.trim();
+            if raw_label.is_none() && !c.is_empty() && !c.contains('=') {
+                raw_label = Some(c.to_string());
+            }
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let next_sec = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            if next_sec == "peer" || next_sec == "interface" {
+                flush_peer(
+                    &mut nodes,
+                    &private_key,
+                    &address,
+                    mtu,
+                    &mut peer_public_key,
+                    &mut preshared_key,
+                    &mut endpoint,
+                    &mut reserved,
+                    &raw_label,
+                );
+            }
+            if next_sec == "interface" {
+                private_key.clear();
+                address.clear();
+                mtu = None;
+            }
+            section = next_sec;
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.split(['#', ';']).next().unwrap_or(v).trim();
+        match (section.as_str(), key.as_str()) {
+            ("interface", "privatekey") => private_key = val.to_string(),
+            ("interface", "address") => address = val.to_string(),
+            ("interface", "mtu") => {
+                mtu = val.parse::<u64>().ok().map(clamp_wireguard_mtu);
+            }
+            ("peer", "publickey") => peer_public_key = val.to_string(),
+            ("peer", "presharedkey") => preshared_key = val.to_string(),
+            ("peer", "endpoint") => endpoint = val.to_string(),
+            ("peer", "reserved") | ("peer", "clientid") => {
+                reserved = parse_wireguard_reserved(val);
+            }
+            _ => {}
+        }
+    }
+
+    flush_peer(
+        &mut nodes,
+        &private_key,
+        &address,
+        mtu,
+        &mut peer_public_key,
+        &mut preshared_key,
+        &mut endpoint,
+        &mut reserved,
+        &raw_label,
+    );
+
+    nodes
+}
+
 pub fn parse_single_uri(raw: &str) -> Option<ParsedNode> {
     let line = raw.trim();
     if line.is_empty() {
@@ -1130,6 +1427,8 @@ pub fn parse_single_uri(raw: &str) -> Option<ParsedNode> {
         parse_hysteria2(line)
     } else if lower.starts_with("tuic://") {
         parse_tuic(line)
+    } else if lower.starts_with("wg://") || lower.starts_with("wireguard://") {
+        parse_wireguard_uri(line)
     } else {
         None
     }
@@ -1155,6 +1454,7 @@ fn parse_singbox_json_outbounds(text: &str) -> Vec<ParsedNode> {
             "shadowsocks" => "SS",
             "hysteria2" => "HY2",
             "tuic" => "TUIC",
+            "wireguard" => "WIREGUARD",
             _ => continue,
         };
         let Some(server) = obj.get("server").and_then(|s| s.as_str()) else { continue };
@@ -1165,6 +1465,13 @@ fn parse_singbox_json_outbounds(text: &str) -> Vec<ParsedNode> {
         if matches!(kind, "vless" | "vmess" | "tuic") {
             let uuid = obj.get("uuid").and_then(|u| u.as_str()).unwrap_or("");
             if !is_valid_uuid(uuid) {
+                continue;
+            }
+        }
+        if kind == "wireguard" {
+            let priv_k = obj.get("private_key").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let pub_k = obj.get("peer_public_key").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if priv_k.is_empty() || pub_k.is_empty() {
                 continue;
             }
         }
@@ -1463,6 +1770,62 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
                 }
                 ("VMESS", Value::Object(o), uuid)
             }
+            "wireguard" => {
+                let Some(private_key) = get_str("private-key").or_else(|| get_str("private_key")) else {
+                    continue;
+                };
+                let Some(peer_public_key) = get_str("public-key").or_else(|| get_str("peer_public_key")) else {
+                    continue;
+                };
+                let mut local_addrs = Vec::new();
+                if let Some(ip4) = get_str("ip") {
+                    local_addrs.extend(normalize_wg_local_addresses(&ip4));
+                }
+                if let Some(ip6) = get_str("ipv6") {
+                    for addr in normalize_wg_local_addresses(&ip6) {
+                        if !local_addrs.contains(&addr) {
+                            local_addrs.push(addr);
+                        }
+                    }
+                }
+                if local_addrs.is_empty() {
+                    local_addrs.push("10.0.0.2/32".to_string());
+                }
+                let mut o = Map::new();
+                o.insert("type".into(), json!("wireguard"));
+                o.insert("server".into(), json!(server));
+                o.insert("server_port".into(), json!(port));
+                o.insert("local_address".into(), json!(local_addrs));
+                o.insert("private_key".into(), json!(private_key.trim()));
+                o.insert("peer_public_key".into(), json!(peer_public_key.trim()));
+                if let Some(psk) = get_str("preshared-key").or_else(|| get_str("pre-shared-key")) {
+                    if !psk.trim().is_empty() {
+                        o.insert("pre_shared_key".into(), json!(psk.trim()));
+                    }
+                }
+                let mtu_val = get_str("mtu")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(clamp_wireguard_mtu)
+                    .unwrap_or(1408);
+                o.insert("mtu".into(), json!(mtu_val));
+                if let Some(res_seq) = map
+                    .get(serde_yaml::Value::String("reserved".into()))
+                    .and_then(|v| v.as_sequence())
+                {
+                    let bytes: Vec<u8> = res_seq
+                        .iter()
+                        .filter_map(|n| n.as_u64().and_then(|v| u8::try_from(v).ok()))
+                        .collect();
+                    if bytes.len() == 3 {
+                        o.insert("reserved".into(), json!(bytes));
+                    }
+                } else if let Some(res_str) = get_str("reserved") {
+                    if let Some(bytes) = parse_wireguard_reserved(&res_str) {
+                        o.insert("reserved".into(), json!(bytes));
+                    }
+                }
+                ("WIREGUARD", Value::Object(o), peer_public_key)
+            }
             _ => continue,
         };
 
@@ -1524,6 +1887,13 @@ pub fn parse_subscription_payload(raw_text: &str) -> Vec<ParsedNode> {
         parsed = parse_clash_yaml(body_trimmed);
     }
 
+    if parsed.is_empty()
+        && (body_trimmed.to_ascii_lowercase().contains("[interface]")
+            && body_trimmed.to_ascii_lowercase().contains("[peer]"))
+    {
+        parsed = parse_wireguard_ini(trimmed);
+    }
+
     if parsed.is_empty() {
         let mut text_to_scan = non_comment_body.clone();
         let has_scheme = text_to_scan.contains("://");
@@ -1534,6 +1904,10 @@ pub fn parse_subscription_payload(raw_text: &str) -> Vec<ParsedNode> {
                     parsed = parse_singbox_json_outbounds(dec_trimmed);
                 } else if dec_trimmed.contains("proxies:") {
                     parsed = parse_clash_yaml(dec_trimmed);
+                } else if dec_trimmed.to_ascii_lowercase().contains("[interface]")
+                    && dec_trimmed.to_ascii_lowercase().contains("[peer]")
+                {
+                    parsed = parse_wireguard_ini(dec_trimmed);
                 } else if dec_trimmed.contains("://") {
                     text_to_scan = dec_trimmed.to_string();
                 }
@@ -1562,12 +1936,20 @@ pub fn parse_subscription_payload(raw_text: &str) -> Vec<ParsedNode> {
         .collect()
 }
 
+pub fn is_udp_quic_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol.trim().to_ascii_uppercase().as_str(),
+        "HY2" | "HYSTERIA2" | "TUIC" | "WIREGUARD" | "WG"
+    )
+}
+
 fn node_priority_score(n: &ParsedNode) -> i32 {
     let mut score = country_tier_score(&n.country);
     match n.protocol.as_str() {
         "VLESS-REALITY" => score += 36,
         "VLESS" => score += 26,
         "HY2" => score += 24,
+        "WIREGUARD" => score += 22,
         "TUIC" => score += 20,
         "TROJAN" => score += 18,
         "SS" => score += 12,
@@ -1580,11 +1962,11 @@ fn node_priority_score(n: &ParsedNode) -> i32 {
     score
 }
 
-/// Stage 1: Anti-spam pre-filter & fast TCP socket check (450 ms).
-/// - Enforces strict TLS filter (when requested) and decoy host rejection.
-/// - Deduplicates IPv4 /24 subnets (max 2 nodes per /24) so IP clones cannot flood the pool.
-/// - Never accepts CDN front IPs or direct nodes into the final list on TCP alone;
-///   returns prioritized candidates (up to `max_candidates`) for Stage 2 real sing-box URL verification.
+/// Stage 1: Transport-aware pre-filter & fast TCP socket check (450 ms).
+/// - For TCP transports (`VLESS`, `VMESS`, `TROJAN`, `SS`), runs fast 450ms `TcpStream::connect`.
+/// - For UDP/QUIC protocols (`HY2`, `TUIC`, `WIREGUARD`), skips TCP probing (which fails on pure UDP
+///   ports) and preserves a dedicated priority quota directly for Stage 2 real core verification.
+/// - Enforces strict TLS filter, decoy host rejection, and IPv4 /24 subnet deduplication.
 pub async fn pre_filter_tcp_candidates(
     nodes: Vec<ParsedNode>,
     strict_tls: bool,
@@ -1597,7 +1979,7 @@ pub async fn pre_filter_tcp_candidates(
         .filter(|n| !(strict_tls && n.insecure) && !is_decoy_host(&n.address))
         .collect();
 
-    if filtered.is_empty() || cancel.is_cancelled() {
+    if filtered.is_empty() || cancel.is_cancelled() || max_candidates == 0 {
         return (Vec::new(), total_raw);
     }
 
@@ -1620,10 +2002,20 @@ pub async fn pre_filter_tcp_candidates(
         }
     }
 
-    let sem = Arc::new(Semaphore::new(24));
-    let mut handles = Vec::with_capacity(deduped.len());
-
+    let mut udp_nodes: Vec<ParsedNode> = Vec::new();
+    let mut tcp_nodes: Vec<ParsedNode> = Vec::new();
     for node in deduped {
+        if is_udp_quic_protocol(&node.protocol) {
+            udp_nodes.push(node);
+        } else {
+            tcp_nodes.push(node);
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(24));
+    let mut handles = Vec::with_capacity(tcp_nodes.len());
+
+    for node in tcp_nodes {
         let permit_sem = Arc::clone(&sem);
         let tok = cancel.clone();
         handles.push(tokio::spawn(async move {
@@ -1654,23 +2046,56 @@ pub async fn pre_filter_tcp_candidates(
         }));
     }
 
-    let mut alive = Vec::new();
+    let mut tcp_alive = Vec::new();
     for h in handles {
         if let Ok(Some(item)) = h.await {
-            alive.push(item);
+            tcp_alive.push(item);
         }
     }
 
-    // Direct non-CDN nodes go first into Stage 2 sing-box verification; CDN fronts come after
-    // and will ONLY pass if Stage 2 real HTTPS proxy check succeeds.
-    alive.sort_by(|a, b| {
+    // Direct non-CDN TCP nodes go first into Stage 2; CDN fronts come after and only pass real core check.
+    tcp_alive.sort_by(|a, b| {
         a.2.cmp(&b.2)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| node_priority_score(&b.0).cmp(&node_priority_score(&a.0)))
     });
-    alive.truncate(max_candidates);
 
-    let kept = alive.into_iter().map(|(n, tcp_ms, _)| (n, tcp_ms)).collect();
+    udp_nodes.sort_by(|a, b| {
+        is_cdn_front_ip(&a.address)
+            .cmp(&is_cdn_front_ip(&b.address))
+            .then_with(|| node_priority_score(b).cmp(&node_priority_score(a)))
+    });
+
+    let udp_quota = if udp_nodes.is_empty() {
+        0
+    } else {
+        ((max_candidates * 30) / 100)
+            .max(1)
+            .min(max_candidates)
+    };
+    let mut udp_take = udp_nodes.len().min(udp_quota);
+    let tcp_take = tcp_alive
+        .len()
+        .min(max_candidates.saturating_sub(udp_take));
+    let remaining_slots = max_candidates.saturating_sub(udp_take + tcp_take);
+    if remaining_slots > 0 && udp_take < udp_nodes.len() {
+        udp_take = (udp_take + remaining_slots).min(udp_nodes.len());
+    }
+
+    let mut kept = Vec::with_capacity(udp_take + tcp_take);
+    for (n, tcp_ms, _) in tcp_alive.into_iter().take(tcp_take) {
+        kept.push((n, tcp_ms));
+    }
+    for n in udp_nodes.into_iter().take(udp_take) {
+        // TCP check skipped for UDP/QUIC; real handshake + auth RTT will be measured in Stage 2
+        kept.push((n, 0));
+    }
+    kept.sort_by(|a, b| {
+        is_cdn_front_ip(&a.0.address)
+            .cmp(&is_cdn_front_ip(&b.0.address))
+            .then_with(|| node_priority_score(&b.0).cmp(&node_priority_score(&a.0)))
+    });
+
     (kept, total_raw)
 }
 
@@ -1688,7 +2113,7 @@ pub fn into_server_profile(id: i64, group_id: i64, node: ParsedNode, tcp_hint_ms
         insecure: node.insecure,
         country: node.country,
         country_verified: false,
-        latency: tcp_hint_ms,
+        latency: tcp_hint_ms.filter(|&v| v > 0),
         download_bps: 0,
         upload_bps: 0,
         ip_out: String::new(),
@@ -1702,6 +2127,9 @@ pub fn into_server_profile(id: i64, group_id: i64, node: ParsedNode, tcp_hint_ms
         up_mbps: node.up_mbps,
         down_mbps: node.down_mbps,
         requires_xray: node.requires_xray,
+        rtt_median_ms: None,
+        jitter_ms: None,
+        score: None,
     }
 }
 
@@ -1722,6 +2150,11 @@ pub fn profile_dedup_key(profile: &ServerProfile) -> String {
             o.get("uuid")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
+                .or_else(|| {
+                    o.get("peer_public_key")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
                 .or_else(|| {
                     let pass = o.get("password").and_then(|v| v.as_str())?;
                     if kind == "shadowsocks" {
@@ -1767,6 +2200,8 @@ pub fn sanitize_profile_legacy(profile: &mut ServerProfile) -> bool {
             || lower.starts_with("hy2://")
             || lower.starts_with("hysteria2://")
             || lower.starts_with("tuic://")
+            || lower.starts_with("wg://")
+            || lower.starts_with("wireguard://")
         {
             match parse_single_uri(&profile.raw_uri) {
                 Some(parsed) => {
@@ -1841,6 +2276,7 @@ pub fn sanitize_profile_legacy(profile: &mut ServerProfile) -> bool {
             "shadowsocks" => "SS".to_string(),
             "hysteria2" => "HY2".to_string(),
             "tuic" => "TUIC".to_string(),
+            "wireguard" => "WIREGUARD".to_string(),
             _ => "PROXY".to_string(),
         }
     };
@@ -1993,5 +2429,61 @@ proxies:
         let once = prof.name.clone();
         assert!(sanitize_profile_legacy(&mut prof));
         assert_eq!(prof.name, once);
+    }
+
+    #[tokio::test]
+    async fn pre_filter_tcp_candidates_keeps_hy2_and_tuic_without_tcp() {
+        let hy2 = parse_single_uri("hy2://secret@8.8.4.4:1#DE%20HY2").unwrap();
+        let tuic = parse_single_uri(
+            "tuic://11111111-1111-1111-1111-111111111111:pass@8.8.8.8:1#FI%20TUIC",
+        )
+        .unwrap();
+        let wg = parse_single_uri(
+            "wg://8.8.4.2:51820?privatekey=priv123=&publickey=pub123=&address=10.0.0.2/32#NL%20WG",
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let (kept, total) = pre_filter_tcp_candidates(vec![hy2, tuic, wg], false, 10, &cancel).await;
+        assert_eq!(total, 3);
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().any(|(n, _)| n.protocol == "HY2"));
+        assert!(kept.iter().any(|(n, _)| n.protocol == "TUIC"));
+        assert!(kept.iter().any(|(n, _)| n.protocol == "WIREGUARD"));
+    }
+
+    #[test]
+    fn parses_wireguard_ini_and_uri_with_reserved_and_mtu() {
+        let ini = r#"
+# DE Cloudflare Edge
+[Interface]
+PrivateKey = cHJpdmF0ZWtleQ==
+Address = 172.16.0.2/32, fd01::2/128
+MTU = 1480
+
+[Peer]
+PublicKey = cHVibGlja2V5
+PresharedKey = cHNrMTIz
+Endpoint = 162.159.192.1:2408
+Reserved = 12, 34, 56
+"#;
+        let nodes = parse_subscription_payload(ini);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].protocol, "WIREGUARD");
+        assert_eq!(nodes[0].singbox_outbound["type"], "wireguard");
+        assert_eq!(nodes[0].singbox_outbound["server_port"], 2408);
+        assert_eq!(nodes[0].singbox_outbound["mtu"], 1420);
+        assert_eq!(nodes[0].singbox_outbound["reserved"], json!([12, 34, 56]));
+        assert_eq!(
+            nodes[0].singbox_outbound["local_address"],
+            json!(["172.16.0.2/32", "fd01::2/128"])
+        );
+
+        let wg_uri = parse_single_uri(
+            "wg://privKeyVal@9.9.9.9:51820?publickey=pubKeyVal&address=10.10.0.2/32&mtu=1380&reserved=AQID#FI%20WG"
+        ).expect("valid wg uri");
+        assert_eq!(wg_uri.protocol, "WIREGUARD");
+        assert_eq!(wg_uri.country, "FI");
+        assert_eq!(wg_uri.singbox_outbound["mtu"], 1380);
+        assert_eq!(wg_uri.singbox_outbound["reserved"], json!([1, 2, 3]));
     }
 }

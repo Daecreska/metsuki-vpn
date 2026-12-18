@@ -14,8 +14,8 @@ use crate::proxy_guard::disable_system_proxy;
 use crate::state::builtin_sources;
 use crate::subscription::{import_from_url_candidates, import_text_or_url};
 use crate::types::{
-    normalize_routing_mode, AiCheckReport, CoreKind, FullSnapshot, LiveStats, NetworkDoctorReport,
-    ServerGroup, ServerProfile, SpeedMeasureResult,
+    normalize_failover_mode, normalize_routing_mode, AiCheckReport, CoreKind, FullSnapshot,
+    LiveStats, NetworkDoctorReport, ServerGroup, ServerProfile, SpeedMeasureResult,
 };
 use crate::SharedEngine;
 use chrono::Utc;
@@ -120,31 +120,49 @@ pub async fn app_connect_fastest(
 
     {
         let mut p = engine.persisted.lock().await;
-        for (pid, (ms, bps)) in &outcome.measured {
+        for (pid, metrics) in &outcome.measured {
             if let Some(node) = p.profiles.iter_mut().find(|n| n.id == *pid) {
-                node.latency = Some(*ms);
-                if *bps > 0 {
-                    node.download_bps = *bps;
+                node.latency = Some(metrics.rtt_median_ms);
+                node.rtt_median_ms = Some(metrics.rtt_median_ms);
+                node.jitter_ms = Some(metrics.jitter_ms);
+                if metrics.download_bps > 0 {
+                    node.download_bps = metrics.download_bps;
                 }
+                if metrics.upload_bps > 0 {
+                    node.upload_bps = metrics.upload_bps;
+                }
+                node.score = Some(metrics.score);
             }
         }
         if let Some(node) = p.profiles.iter_mut().find(|n| n.id == outcome.winner_id) {
             node.latency = Some(outcome.winner_ms);
+            node.rtt_median_ms = Some(outcome.winner_ms);
+            node.jitter_ms = Some(outcome.winner_jitter_ms);
             if outcome.winner_bps > 0 {
                 node.download_bps = outcome.winner_bps;
             }
+            if outcome.winner_upload_bps > 0 {
+                node.upload_bps = outcome.winner_upload_bps;
+            }
+            node.score = Some(outcome.winner_score);
         }
     }
 
-    let speed_note = if outcome.winner_bps > 0 {
-        format!(", {:.1} Mbps", outcome.winner_bps as f64 / 1_000_000.0)
+    let speed_note = if outcome.winner_bps > 0 || outcome.winner_upload_bps > 0 {
+        format!(
+            ", ↓{:.1}/↑{:.1} Mbps, jitter {} ms, score {:.1}",
+            outcome.winner_bps as f64 / 1_000_000.0,
+            outcome.winner_upload_bps as f64 / 1_000_000.0,
+            outcome.winner_jitter_ms,
+            outcome.winner_score
+        )
     } else {
         String::new()
     };
     push_log(
         &engine.logs,
         format!(
-            "Connection Racing winner: profile #{} ({} ms{})",
+            "Connection Racing winner: profile #{} ({} ms median{})",
             outcome.winner_id, outcome.winner_ms, speed_note
         ),
     );
@@ -1321,6 +1339,7 @@ pub async fn app_update_preferences(
     dpi_bypass_fragment: Option<bool>,
     kill_switch_strict: Option<bool>,
     tun_mtu: Option<u16>,
+    failover_mode: Option<String>,
 ) -> Result<FullSnapshot, String> {
     let _op = engine.connect_op_lock.lock().await;
 
@@ -1349,6 +1368,9 @@ pub async fn app_update_preferences(
         }
         if let Some(mtu) = tun_mtu {
             p.preferences.tun_mtu = Some(mtu.clamp(1280, 9000));
+        }
+        if let Some(fm) = failover_mode {
+            p.preferences.failover_mode = normalize_failover_mode(&fm);
         }
         p.preferences.leak_guard.kill_switch_strict
     };

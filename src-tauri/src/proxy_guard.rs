@@ -34,6 +34,87 @@ pub fn is_loopback_proxy(server: &str) -> bool {
     })
 }
 
+pub fn extract_loopback_targets(server: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for part in server.trim().split(';') {
+        let mut s = part.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some((_, rhs)) = s.split_once('=') {
+            s = rhs.trim();
+        }
+        if let Some((_, rhs)) = s.split_once("://") {
+            s = rhs.trim();
+        }
+        if let Some((before_slash, _)) = s.split_once('/') {
+            s = before_slash.trim();
+        }
+        let low = s.to_ascii_lowercase();
+        let is_lb = low == "localhost"
+            || low.starts_with("localhost:")
+            || low == "127.0.0.1"
+            || low.starts_with("127.0.0.1:")
+            || low.starts_with("127.")
+            || low == "[::1]"
+            || low.starts_with("[::1]:")
+            || low == "::1"
+            || low.starts_with("::1:");
+        if !is_lb {
+            continue;
+        }
+        let addr = if s.starts_with('[') {
+            if s.contains("]:") {
+                s.to_string()
+            } else {
+                continue;
+            }
+        } else if low == "::1" {
+            continue;
+        } else if low.starts_with("::1:") {
+            let port = &s[4..];
+            if port.is_empty() {
+                continue;
+            }
+            format!("[::1]:{port}")
+        } else if s.contains(':') {
+            s.to_string()
+        } else {
+            continue;
+        };
+        if !targets.contains(&addr) {
+            targets.push(addr);
+        }
+    }
+    targets
+}
+
+pub fn is_loopback_proxy_alive(server: &str, timeout_ms: u64) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let timeout = Duration::from_millis(timeout_ms.max(20));
+    for target in extract_loopback_targets(server) {
+        if let Ok(addrs) = target.to_socket_addrs() {
+            for addr in addrs {
+                if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn decide_loopback_restore(backup: &ProxyBackup, loopback_alive: bool) -> (u32, String) {
+    let loopback = is_loopback_proxy(&backup.proxy_server);
+    if loopback && !loopback_alive {
+        (0u32, String::new())
+    } else {
+        (backup.proxy_enable, backup.proxy_server.clone())
+    }
+}
+
 pub fn backup_file_path() -> PathBuf {
     resolve_local_data_dir()
         .join("Sutemi")
@@ -138,19 +219,14 @@ mod win_impl {
             .map_err(|e| format!("Cannot open Internet Settings registry: {e}"))?;
 
         let restored = if let Some(backup) = read_json_file::<ProxyBackup>(backup_path) {
-            let loopback = is_loopback_proxy(&backup.proxy_server);
-            let orig_enable = if loopback {
-                0u32
+            let loopback_alive = if is_loopback_proxy(&backup.proxy_server) {
+                is_loopback_proxy_alive(&backup.proxy_server, 150)
             } else {
-                backup.proxy_enable
+                false
             };
+            let (orig_enable, orig_server) = decide_loopback_restore(&backup, loopback_alive);
             let _ = key.set_value("ProxyEnable", &orig_enable);
-            if backup.proxy_server.is_empty() || loopback {
-                let empty = "";
-                let _ = key.set_value("ProxyServer", &empty);
-            } else {
-                let _ = key.set_value("ProxyServer", &backup.proxy_server);
-            }
+            let _ = key.set_value("ProxyServer", &orig_server);
             if backup.proxy_override.is_empty() {
                 let _ = key.delete_value("ProxyOverride");
             } else {
@@ -399,7 +475,9 @@ pub fn install_console_ctrl_handler() {}
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_proxy;
+    use super::{decide_loopback_restore, is_loopback_proxy, is_loopback_proxy_alive};
+    use crate::types::ProxyBackup;
+    use std::net::TcpListener;
 
     #[test]
     fn detects_loopback_proxy_variants() {
@@ -411,5 +489,41 @@ mod tests {
         assert!(!is_loopback_proxy(""));
         assert!(!is_loopback_proxy("proxy.corp.local:8080"));
         assert!(!is_loopback_proxy("10.0.0.2:3128"));
+    }
+
+    #[test]
+    fn loopback_restore_preserves_live_proxy_and_clears_dead_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+        let port = listener.local_addr().expect("local addr").port();
+        let endpoint = format!("http=127.0.0.1:{port};https=127.0.0.1:{port}");
+
+        let backup = ProxyBackup {
+            active_by_sutemi: true,
+            proxy_enable: 1,
+            proxy_server: endpoint.clone(),
+            proxy_override: "<local>".into(),
+            auto_config_url: String::new(),
+            saved_at: 0,
+            pid: 1,
+        };
+
+        assert!(is_loopback_proxy_alive(&endpoint, 150));
+        let (en_alive, srv_alive) = decide_loopback_restore(&backup, true);
+        assert_eq!(en_alive, 1);
+        assert_eq!(srv_alive, endpoint);
+
+        drop(listener);
+        assert!(!is_loopback_proxy_alive(&endpoint, 150));
+        let (en_dead, srv_dead) = decide_loopback_restore(&backup, false);
+        assert_eq!(en_dead, 0);
+        assert!(srv_dead.is_empty());
+
+        let corp_backup = ProxyBackup {
+            proxy_server: "proxy.corp.local:8080".into(),
+            ..backup
+        };
+        let (en_corp, srv_corp) = decide_loopback_restore(&corp_backup, false);
+        assert_eq!(en_corp, 1);
+        assert_eq!(srv_corp, "proxy.corp.local:8080");
     }
 }

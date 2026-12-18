@@ -127,7 +127,7 @@ fn is_xhttp_profile(profile: &ServerProfile) -> bool {
 }
 
 /// Builds a compact outbound pool starting with the active server plus the healthiest standby backups
-/// so silent zero-drop failover can switch tunnels via Clash API without restarting the core.
+/// so fast automatic failover can switch tunnels via Clash API without restarting the core.
 pub fn compute_standby_pool(
     profiles: &[ServerProfile],
     primary_id: i64,
@@ -379,7 +379,25 @@ pub fn sanitize_singbox_outbound(obj: &mut Map<String, Value>, strict_tls: bool)
                 }
             }
         }
+        "wireguard" => {
+            if let Some(mtu_val) = obj.get("mtu").and_then(|v| v.as_u64()) {
+                obj.insert("mtu".into(), json!((mtu_val as u16).clamp(1280, 1420)));
+            } else {
+                obj.insert("mtu".into(), json!(1408));
+            }
+            obj.remove("tls");
+            obj.remove("multiplex");
+        }
         _ => {}
+    }
+}
+
+pub fn adaptive_wireguard_mtu(raw_mtu: Option<u64>, tun_mtu: Option<u16>) -> u16 {
+    let base = raw_mtu.map(|m| (m as u16).clamp(1280, 1420)).unwrap_or(1408);
+    match tun_mtu.filter(|&m| (1280..=1500).contains(&m)) {
+        // Leave headroom (~80 bytes for outer UDP/IPv4/WG framing) if user caps small link MTU
+        Some(tm) if tm < 1500 => (tm.saturating_sub(80)).clamp(1280, base),
+        _ => base,
     }
 }
 
@@ -414,6 +432,10 @@ pub fn prepare_outbound_with_opts(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if kind == "wireguard" {
+        let raw_mtu = obj.get("mtu").and_then(|v| v.as_u64());
+        obj.insert("mtu".into(), json!(adaptive_wireguard_mtu(raw_mtu, None)));
+    }
     let has_flow = obj
         .get("flow")
         .and_then(|v| v.as_str())
@@ -575,6 +597,7 @@ pub fn build_singbox_config_with_opts(
     let all_node_tags: Vec<String> = pool.iter().map(|p| node_tag(p.id)).collect();
     let main_default = all_node_tags[0].clone();
 
+    let interrupt_exist = crate::types::normalize_failover_mode(&prefs.failover_mode) == "aggressive";
     let extra_bridge_cap = usize::from(bridge_profile.is_some());
     let mut outbounds: Vec<Value> = Vec::with_capacity(pool.len() + 2 + extra_bridge_cap);
     outbounds.push(json!({
@@ -582,7 +605,7 @@ pub fn build_singbox_config_with_opts(
         "tag": TAG_MAIN_TUNNEL,
         "outbounds": all_node_tags,
         "default": main_default,
-        "interrupt_exist_connections": false
+        "interrupt_exist_connections": interrupt_exist
     }));
 
     for p in &pool {
@@ -593,9 +616,13 @@ pub fn build_singbox_config_with_opts(
             prefs.leak_guard.dpi_bypass_fragment,
             singbox_version,
         );
-        if let Some(bridge) = bridge_profile {
-            if p.id != bridge.id {
-                if let Some(obj) = val.as_object_mut() {
+        if let Some(obj) = val.as_object_mut() {
+            if obj.get("type").and_then(|v| v.as_str()) == Some("wireguard") {
+                let raw_mtu = obj.get("mtu").and_then(|v| v.as_u64());
+                obj.insert("mtu".into(), json!(adaptive_wireguard_mtu(raw_mtu, prefs.tun_mtu)));
+            }
+            if let Some(bridge) = bridge_profile {
+                if p.id != bridge.id {
                     obj.insert("detour".into(), json!(node_tag(bridge.id)));
                 }
             }
@@ -1284,7 +1311,7 @@ fn build_xray_outbound_for_profile(
         }
         other => {
             return Err(format!(
-                "Protocol '{other}' requires sing-box core. Switch Core to sing-box for Hysteria2/TUIC."
+                "Protocol '{other}' requires sing-box core. Switch Core to sing-box for Hysteria2/TUIC/WireGuard."
             ));
         }
     };
@@ -1686,5 +1713,49 @@ mod tests {
 
         let (standbys, _) = compute_standby_pool(&[p1, p2, p3, p4], 1);
         assert_eq!(standbys, vec![3, 4]);
+    }
+
+    #[test]
+    fn wireguard_uses_adaptive_l3_mtu_and_failover_mode_sets_interrupt_flag() {
+        let wg = into_server_profile(
+            1,
+            1,
+            parse_single_uri(
+                "wg://privKey@162.159.192.1:2408?publickey=pubKey&address=10.0.0.2/32&mtu=1480#DE%20WG"
+            )
+            .unwrap(),
+            Some(30),
+        );
+
+        let mut prefs = AppPreferences::default();
+        prefs.failover_mode = "graceful".to_string();
+        let (cfg_graceful, _) = build_singbox_config_with_opts(
+            std::slice::from_ref(&wg),
+            1,
+            &prefs,
+            10808,
+            19090,
+            "sec",
+            true,
+            "1.11.15",
+        )
+        .unwrap();
+        assert_eq!(cfg_graceful["outbounds"][0]["interrupt_exist_connections"], false);
+        assert_eq!(cfg_graceful["inbounds"][1]["mtu"], 9000);
+        assert_eq!(cfg_graceful["outbounds"][1]["mtu"], 1420);
+
+        prefs.failover_mode = "aggressive".to_string();
+        let (cfg_aggressive, _) = build_singbox_config_with_opts(
+            &[wg],
+            1,
+            &prefs,
+            10808,
+            19090,
+            "sec",
+            true,
+            "1.11.15",
+        )
+        .unwrap();
+        assert_eq!(cfg_aggressive["outbounds"][0]["interrupt_exist_connections"], true);
     }
 }

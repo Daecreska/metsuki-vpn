@@ -650,6 +650,15 @@ function renderMain() {
     });
   }
 
+  const failoverMode = (preferences && preferences.failoverMode) || 'graceful';
+  const failoverSeg = el('failoverModeSeg');
+  if (failoverSeg) {
+    failoverSeg.querySelectorAll('button[data-failover]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.failover === failoverMode);
+      btn.disabled = lockControls;
+    });
+  }
+
   const dpiToggle = el('dpiFragmentToggle');
   if (dpiToggle) {
     dpiToggle.checked = Boolean(leak.dpiBypassFragment);
@@ -975,11 +984,22 @@ function populateTitleBadges(titleWrap, p) {
   }
 }
 
+function formatProfileTooltip(p) {
+  const parts = [p.name];
+  if (p.rttMedianMs && p.rttMedianMs > 0) parts.push(`Median RTT: ${p.rttMedianMs} ms`);
+  if (typeof p.jitterMs === 'number' && p.jitterMs > 0) parts.push(`Jitter: ${p.jitterMs} ms`);
+  if (p.downloadBps > 0) parts.push(`Down: ${(p.downloadBps / 1e6).toFixed(1)} Mbps`);
+  if (p.uploadBps > 0) parts.push(`Up: ${(p.uploadBps / 1e6).toFixed(1)} Mbps`);
+  if (typeof p.score === 'number' && p.score > 0) parts.push(`Score: ${p.score.toFixed(1)}`);
+  return parts.join(' · ');
+}
+
 function buildRowElement(p, runId, isConnected) {
   const row = document.createElement('div');
   const isActive = isConnected && Number(runId) === p.id;
   row.className = 'profile-row' + (isActive ? ' active-row' : '');
   row.dataset.profileId = String(p.id);
+  row.title = formatProfileTooltip(p);
 
   row.addEventListener('click', e => {
     if (e.shiftKey) {
@@ -1126,6 +1146,7 @@ function ensureVirtualContainers(listEl) {
 function updateRowContents(row, p, runId, isConnected) {
   const isActive = isConnected && Number(runId) === p.id;
   row.classList.toggle('active-row', isActive);
+  row.title = formatProfileTooltip(p);
   const checkEl = row.querySelector('.row-check');
   if (checkEl) checkEl.setAttribute('aria-label', `Select ${p.name}`);
   const flagEl = row.querySelector('.country-badge');
@@ -1837,6 +1858,22 @@ if (routingSegEl) {
             ? 'AI-Only Split Tunneling'
             : 'Global Tunnel';
         showToast(`Routing Mode: ${label}`);
+      });
+    });
+  });
+}
+
+const failoverSegEl = el('failoverModeSeg');
+if (failoverSegEl) {
+  failoverSegEl.querySelectorAll('button[data-failover]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const targetMode = btn.dataset.failover === 'aggressive' ? 'aggressive' : 'graceful';
+      if (appState && appState.preferences && appState.preferences.failoverMode === targetMode) return;
+      runAction(async () => {
+        applyStateSnapshot(await window.sutemiUI.updatePreferences({ failoverMode: targetMode }));
+        showToast(targetMode === 'aggressive'
+          ? 'Failover Mode: Aggressive (resets stale sockets on switch)'
+          : 'Failover Mode: Graceful (smooth switch)');
       });
     });
   });

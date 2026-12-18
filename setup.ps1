@@ -1,14 +1,63 @@
 param(
     [switch]$WithXray,
-    [switch]$SkipRun
+    [switch]$SkipRun,
+    [switch]$SkipChecksum
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+$WINTUN_0141_SHA256 = "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51"
+
 function Write-Step($message) {
     Write-Host "`n==> $message" -ForegroundColor Cyan
+}
+
+function Assert-FileSha256([string]$FilePath, [string]$ExpectedHash, [string]$Label) {
+    $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToUpperInvariant()
+    if (-not $ExpectedHash) {
+        if ($SkipChecksum) {
+            Write-Host "SHA-256 ($Label, unverified): $actual" -ForegroundColor Yellow
+            return
+        }
+        Remove-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
+        throw "No published SHA-256 checksum available for $Label (computed $actual). Pass -SkipChecksum to bypass."
+    }
+    $expected = $ExpectedHash.Trim().ToUpperInvariant()
+    if ($actual -ne $expected) {
+        Remove-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 mismatch for $Label! Expected $expected, got $actual."
+    }
+    Write-Host "SHA-256 verified ($Label): $actual" -ForegroundColor Green
+}
+
+function Resolve-ReleaseAssetSha256($Release, $Asset, [hashtable]$Headers) {
+    if ($Asset.digest -and ($Asset.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
+        return $Matches[1].ToUpperInvariant()
+    }
+    $escaped = [regex]::Escape($Asset.name)
+    $sidecar = $Release.assets | Where-Object {
+        $_.name -eq "$($Asset.name).sha256" -or
+        $_.name -eq "$($Asset.name).dgst" -or
+        $_.name -match '(?i)(sha256|checksums)'
+    } | Select-Object -First 1
+    if (-not $sidecar) {
+        return $null
+    }
+    $text = (Invoke-WebRequest -Uri $sidecar.browser_download_url -Headers $Headers).Content
+    foreach ($line in ($text -split "`r?`n")) {
+        if ($line -match "([0-9a-fA-F]{64}).*$escaped") {
+            return $Matches[1].ToUpperInvariant()
+        }
+        if ($line -match "(?i)SHA2-?256\(\s*$escaped\s*\)\s*=\s*([0-9a-fA-F]{64})") {
+            return $Matches[1].ToUpperInvariant()
+        }
+        if ($sidecar.name -eq "$($Asset.name).sha256" -and $line -match '^\s*([0-9a-fA-F]{64})\b') {
+            return $Matches[1].ToUpperInvariant()
+        }
+    }
+    return $null
 }
 
 $Project = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -53,6 +102,13 @@ function Get-GitHubReleaseAsset([string]$Repo, [string]$Tag, [string]$Pattern, [
     }
     Write-Host ("Downloading " + $asset.name + " (" + [math]::Round($asset.size / 1MB, 1) + " MB)...")
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $Destination -Headers @{ "User-Agent" = "Sutemi-Setup" }
+    $expectedSha = Resolve-ReleaseAssetSha256 $release $asset @{ "User-Agent" = "Sutemi-Setup" }
+    if ($SkipChecksum) {
+        $actualSha = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToUpperInvariant()
+        Write-Host "SHA-256 ($($asset.name), -SkipChecksum): $actualSha" -ForegroundColor Yellow
+    } else {
+        Assert-FileSha256 $Destination $expectedSha $asset.name
+    }
     return @{ Tag = $release.tag_name; Name = $asset.name }
 }
 
@@ -91,6 +147,12 @@ try {
         try {
             $wtZip = Join-Path $TempDir "wintun.zip"
             Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wtZip -Headers @{ "User-Agent" = "Sutemi-Setup" }
+            if ($SkipChecksum) {
+                $wtSha = (Get-FileHash -LiteralPath $wtZip -Algorithm SHA256).Hash.ToUpperInvariant()
+                Write-Host "SHA-256 (wintun-0.14.1.zip, -SkipChecksum): $wtSha" -ForegroundColor Yellow
+            } else {
+                Assert-FileSha256 $wtZip $WINTUN_0141_SHA256 "wintun-0.14.1.zip"
+            }
             $wtExtract = Join-Path $TempDir "wintun"
             Expand-Archive -LiteralPath $wtZip -DestinationPath $wtExtract -Force
             $dll = Get-ChildItem -Path $wtExtract -Filter "wintun.dll" -File -Recurse | Where-Object { $_.DirectoryName -match 'amd64' } | Select-Object -First 1
