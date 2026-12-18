@@ -175,6 +175,44 @@ fn select_compatible_xray_standby(
     fallback.first().map(|p| p.id)
 }
 
+pub fn select_recovery_candidates(
+    failed_id: Option<i64>,
+    standby_ids: &[i64],
+    profiles: &[ServerProfile],
+    limit: usize,
+) -> Vec<i64> {
+    let mut out = Vec::with_capacity(limit);
+    for sid in standby_ids {
+        if out.len() >= limit {
+            break;
+        }
+        if Some(*sid) == failed_id {
+            continue;
+        }
+        if profiles.iter().any(|p| p.id == *sid) && !out.contains(sid) {
+            out.push(*sid);
+        }
+    }
+    if out.len() < limit {
+        let mut sorted: Vec<&ServerProfile> = profiles
+            .iter()
+            .filter(|p| Some(p.id) != failed_id && !out.contains(&p.id) && !p.quarantined)
+            .collect();
+        sorted.sort_by_key(|p| match p.latency {
+            Some(ms) if ms > 0 => (0, ms, p.id),
+            None => (1, 0, p.id),
+            Some(_) => (2, 0, p.id),
+        });
+        for p in sorted {
+            if out.len() >= limit {
+                break;
+            }
+            out.push(p.id);
+        }
+    }
+    out
+}
+
 async fn handle_unexpected_core_exit(app: &AppHandle, engine: &SharedEngine) {
     let dead_core = {
         let mut core_guard = engine.core.lock().await;
@@ -192,7 +230,21 @@ async fn handle_unexpected_core_exit(app: &AppHandle, engine: &SharedEngine) {
 
     dead.flush_logs().await;
     let detail = dead.last_exit_detail();
-    let kind_name = dead.kind.as_str();
+    let kind_name = dead.kind.as_str().to_string();
+
+    let (failed_id, standby_ids) = {
+        let rt = engine.runtime.lock().await;
+        (rt.status.running_id, rt.standby_ids.clone())
+    };
+    let (auto_failover, kill_switch_strict, profiles) = {
+        let p = engine.persisted.lock().await;
+        (
+            p.preferences.auto_failover,
+            p.preferences.leak_guard.kill_switch_strict,
+            p.profiles.clone(),
+        )
+    };
+    let wfp_was_locked = kill_switch_strict || engine.is_wfp_active_now().await;
 
     engine.cancel_active_ai_check().await;
     if let Err(e) = disable_system_proxy(&engine.paths.proxy_backup_file) {
@@ -202,10 +254,109 @@ async fn handle_unexpected_core_exit(app: &AppHandle, engine: &SharedEngine) {
         );
     }
 
-    let msg = format!("{kind_name} core exited unexpectedly: {detail}");
-    push_log(&engine.logs, msg.as_str());
+    let crash_msg = format!("{kind_name} core exited unexpectedly: {detail}");
+    push_log(&engine.logs, crash_msg.as_str());
+
+    // Bounded crash recovery when auto_failover is enabled, keeping WFP locked if engaged
+    if auto_failover {
+        let candidates = select_recovery_candidates(failed_id, &standby_ids, &profiles, 3);
+        let backoffs_ms = [600u64, 1500, 3000];
+        let _op = engine.connect_op_lock.lock().await;
+
+        for (attempt_idx, cand_id) in candidates.into_iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(
+                *backoffs_ms.get(attempt_idx).unwrap_or(&3000),
+            ))
+            .await;
+
+            let cand_name = profiles
+                .iter()
+                .find(|p| p.id == cand_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| format!("#{cand_id}"));
+            push_log(
+                &engine.logs,
+                format!(
+                    "Crash recovery attempt {}/3: switching to '{cand_name}'...",
+                    attempt_idx + 1
+                ),
+            );
+
+            let started = Instant::now();
+            if let Err(e) = engine
+                .connect_preserving_wfp_locked(cand_id, wfp_was_locked)
+                .await
+            {
+                push_log(
+                    &engine.logs,
+                    format!("Crash recovery candidate '{cand_name}' failed: {e}"),
+                );
+                continue;
+            }
+
+            let (new_kind, new_mixed, new_clash, new_secret) = {
+                let cg = engine.core.lock().await;
+                match cg.as_ref() {
+                    Some(c) => (c.kind, c.mixed_port, c.clash_port, c.clash_secret.clone()),
+                    None => continue,
+                }
+            };
+            let api_client = build_local_api_client();
+            let probe_res = match new_kind {
+                CoreKind::SingBox => {
+                    let tag = node_tag(cand_id);
+                    probe_singbox_multi_endpoint(&api_client, new_clash, &new_secret, &tag, 0, 2600)
+                        .await
+                }
+                CoreKind::Xray => probe_xray_multi_endpoint(new_mixed, 0, 2600).await,
+            };
+
+            if probe_res.is_ok() {
+                let switch_ms = started.elapsed().as_millis() as u64;
+                let from_id = failed_id.unwrap_or(0);
+                let from_name = profiles
+                    .iter()
+                    .find(|p| p.id == from_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| format!("#{from_id}"));
+
+                {
+                    let mut rt = engine.runtime.lock().await;
+                    rt.status.failover_count += 1;
+                    rt.status.last_failover_reason = Some(crash_msg.clone());
+                }
+                push_log(
+                    &engine.logs,
+                    format!(
+                        "Crash recovery succeeded in {switch_ms} ms: {from_name} -> {cand_name}"
+                    ),
+                );
+                let evt = FailoverEvent {
+                    from_id,
+                    from_name,
+                    to_id: cand_id,
+                    to_name: cand_name,
+                    reason: crash_msg,
+                    switch_ms,
+                    timestamp: Utc::now().timestamp_millis(),
+                };
+                let _ = app.emit("app:failover", &evt);
+                let snap = engine.build_snapshot(None).await;
+                let _ = app.emit("app:state-changed", &snap);
+                return;
+            }
+        }
+    }
 
     engine.is_connected.store(false, Ordering::SeqCst);
+    let emergency_lock = engine.is_wfp_active_now().await;
+    let final_degraded = if emergency_lock {
+        format!(
+            "{crash_msg}. WFP emergency lock remains active — click Reconnect or Disconnect to release."
+        )
+    } else {
+        crash_msg
+    };
 
     {
         let mut rt = engine.runtime.lock().await;
@@ -213,12 +364,14 @@ async fn handle_unexpected_core_exit(app: &AppHandle, engine: &SharedEngine) {
         rt.status.running_id = None;
         rt.status.tun_active = false;
         rt.status.tun_conflict = None;
-        rt.status.degraded = Some(msg);
+        rt.status.degraded = Some(final_degraded);
         rt.status.connected_since = None;
         rt.standby_ids.clear();
         rt.system_proxy_active = false;
         rt.proxy_endpoint = "127.0.0.1:0".into();
         rt.clash_api_endpoint.clear();
+        rt.engine.wfp_killswitch_active = emergency_lock;
+        rt.engine.wfp_emergency_lock = emergency_lock;
     }
 
     {
@@ -303,14 +456,18 @@ pub fn spawn_background_monitors(app: AppHandle, engine: Arc<SharedEngine>) {
                 let (same_alive, core_died_inner) = {
                     let mut core_guard = engine_traffic.core.lock().await;
                     match core_guard.as_mut() {
-                        Some(running) if !running.is_alive() => (false, true),
-                        Some(running)
-                            if running.kind == CoreKind::SingBox
-                                && running.clash_port == clash_port =>
-                        {
-                            (true, false)
+                        Some(running) => {
+                            if !running.is_alive() {
+                                (false, true)
+                            } else if running.kind == CoreKind::SingBox
+                                && running.clash_port == clash_port
+                            {
+                                (true, false)
+                            } else {
+                                (false, false)
+                            }
                         }
-                        _ => (false, false),
+                        None => (false, false),
                     }
                 };
 
@@ -825,6 +982,19 @@ mod tests {
         assert!(is_failover_cooldown_active(Some(now), 60, true));
         assert!(!is_failover_cooldown_active(Some(now), 60, false));
         assert!(!is_failover_cooldown_active(None, 60, true));
+    }
+
+    #[test]
+    fn recovery_candidate_selection_excludes_failed_node_and_prioritizes_standby() {
+        use crate::parser::{into_server_profile, parse_single_uri};
+        let p1 = into_server_profile(1, 1, parse_single_uri("hy2://a@1.1.1.2:443#Failed").unwrap(), Some(20));
+        let p2 = into_server_profile(2, 1, parse_single_uri("hy2://a@1.1.1.3:443#StandbyA").unwrap(), Some(90));
+        let p3 = into_server_profile(3, 1, parse_single_uri("hy2://a@1.1.1.4:443#FastPool").unwrap(), Some(45));
+        let mut p4 = into_server_profile(4, 1, parse_single_uri("hy2://a@1.1.1.5:443#Quarantined").unwrap(), Some(10));
+        p4.quarantined = true;
+
+        let chosen = select_recovery_candidates(Some(1), &[2], &[p1, p2, p3, p4], 3);
+        assert_eq!(chosen, vec![2, 3]);
     }
 }
 

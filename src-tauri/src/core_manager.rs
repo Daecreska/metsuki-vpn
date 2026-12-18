@@ -30,10 +30,10 @@ unsafe impl Sync for JobGuard {}
 
 #[cfg(windows)]
 impl JobGuard {
-    pub fn create_and_assign(pid: u32) -> Option<Self> {
+    pub fn create_and_assign(pid: u32) -> Result<Self, String> {
         use std::mem::{size_of, zeroed};
         use std::ptr::null;
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
             SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -43,10 +43,14 @@ impl JobGuard {
             OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
         };
 
+        if pid == 0 {
+            return Err("Invalid zero PID for Job Object assignment".into());
+        }
+
         unsafe {
             let job = CreateJobObjectW(null(), null());
             if job.is_null() {
-                return None;
+                return Err(format!("CreateJobObjectW failed: {}", GetLastError()));
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -57,22 +61,25 @@ impl JobGuard {
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
             if ok == 0 {
+                let err = GetLastError();
                 CloseHandle(job);
-                return None;
+                return Err(format!("SetInformationJobObject failed: {err}"));
             }
 
             let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
             if proc_handle.is_null() {
+                let err = GetLastError();
                 CloseHandle(job);
-                return None;
+                return Err(format!("OpenProcess({pid}) failed: {err}"));
             }
             let assigned = AssignProcessToJobObject(job, proc_handle);
+            let assign_err = GetLastError();
             CloseHandle(proc_handle);
             if assigned == 0 {
                 CloseHandle(job);
-                return None;
+                return Err(format!("AssignProcessToJobObject({pid}) failed: {assign_err}"));
             }
-            Some(Self { handle: job })
+            Ok(Self { handle: job })
         }
     }
 }
@@ -93,8 +100,11 @@ pub struct JobGuard;
 
 #[cfg(not(windows))]
 impl JobGuard {
-    pub fn create_and_assign(_pid: u32) -> Option<Self> {
-        Some(Self)
+    pub fn create_and_assign(pid: u32) -> Result<Self, String> {
+        if pid == 0 {
+            return Err("Invalid zero PID".into());
+        }
+        Ok(Self)
     }
 }
 
@@ -241,6 +251,7 @@ pub struct RunningCore {
     pub _job: Option<JobGuard>,
     pub bridge_child: Option<Child>,
     pub _bridge_job: Option<JobGuard>,
+    pub expect_bridge: bool,
     pub managed_via_helper: bool,
     pub mixed_port: u16,
     pub clash_port: u16,
@@ -268,7 +279,11 @@ impl RunningCore {
     pub fn is_alive(&mut self) -> bool {
         if self.managed_via_helper {
             return send_helper_command(HelperRequest::QueryStatus)
-                .map(|r| r.ok && r.tun_running)
+                .map(|r| {
+                    r.ok
+                        && r.core_running
+                        && (!self.expect_bridge || (r.bridge_running && r.bridge_ready))
+                })
                 .unwrap_or(false);
         }
         let main_alive = self
@@ -276,17 +291,30 @@ impl RunningCore {
             .as_mut()
             .map(|c| matches!(c.try_wait(), Ok(None)))
             .unwrap_or(false);
-        let bridge_alive = self
-            .bridge_child
-            .as_mut()
-            .map(|b| matches!(b.try_wait(), Ok(None)))
-            .unwrap_or(true);
+        let bridge_alive = if self.expect_bridge {
+            self.bridge_child
+                .as_mut()
+                .map(|b| matches!(b.try_wait(), Ok(None)))
+                .unwrap_or(false)
+        } else {
+            self.bridge_child
+                .as_mut()
+                .map(|b| matches!(b.try_wait(), Ok(None)))
+                .unwrap_or(true)
+        };
         main_alive && bridge_alive
     }
 
     pub fn last_exit_detail(&mut self) -> String {
         if self.managed_via_helper {
-            return "helper-managed TUN core exited".to_string();
+            return match send_helper_command(HelperRequest::QueryStatus) {
+                Ok(r) if self.expect_bridge && !r.bridge_running => {
+                    "helper-managed Xray bridge exited".to_string()
+                }
+                Ok(r) if !r.core_running => "helper-managed TUN core exited".to_string(),
+                Ok(_) => "helper-managed TUN stopped unexpectedly".to_string(),
+                Err(e) => format!("helper connection lost: {e}"),
+            };
         }
         let code_info = match self.child.as_mut().map(|c| c.try_wait()) {
             Some(Ok(Some(status))) => format!("exit {status}"),
@@ -408,7 +436,20 @@ fn spawn_raw_child(
         .spawn()
         .map_err(|e| format!("Failed to start {} at {}: {e}", kind.as_str(), bin_path.display()))?;
 
-    let job = child.id().and_then(JobGuard::create_and_assign);
+    let pid = match child.id() {
+        Some(id) => id,
+        None => {
+            let _ = child.start_kill();
+            return Err(format!("{} exited immediately after spawn", kind.as_str()));
+        }
+    };
+    let job = match JobGuard::create_and_assign(pid) {
+        Ok(j) => Some(j),
+        Err(e) => {
+            let _ = child.start_kill();
+            return Err(format!("Job Object assignment failed for {}: {e}", kind.as_str()));
+        }
+    };
 
     let stdout_task = child.stdout.take().map(|stdout| {
         let log_sink = Arc::clone(logs);
@@ -468,6 +509,7 @@ pub fn spawn_core_process(
         _job: job,
         bridge_child: None,
         _bridge_job: None,
+        expect_bridge: false,
         managed_via_helper: false,
         mixed_port,
         clash_port,
@@ -531,6 +573,7 @@ pub fn spawn_xray_tun_bridge_processes(
         _job: job,
         bridge_child: Some(bridge_child),
         _bridge_job: bridge_job,
+        expect_bridge: true,
         managed_via_helper: false,
         mixed_port,
         clash_port,
@@ -550,10 +593,9 @@ pub fn spawn_xray_tun_bridge_processes(
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_helper_managed_core(
     kind: CoreKind,
-    bin_path: &Path,
     config_path: &Path,
     config_json: &Value,
-    bridge_bin_path: Option<&Path>,
+    use_bridge: bool,
     bridge_config_path: Option<&Path>,
     bridge_config_json: Option<&Value>,
     mixed_port: u16,
@@ -567,9 +609,8 @@ pub fn spawn_helper_managed_core(
 
     let resp = send_helper_command(HelperRequest::StartTun {
         core_kind: kind,
-        bin_path: bin_path.display().to_string(),
+        use_bridge,
         config_path: config_path.display().to_string(),
-        bridge_bin_path: bridge_bin_path.map(|p| p.display().to_string()),
         bridge_config_path: bridge_config_path.map(|p| p.display().to_string()),
     })?;
     if !resp.ok {
@@ -584,6 +625,7 @@ pub fn spawn_helper_managed_core(
         _job: None,
         bridge_child: None,
         _bridge_job: None,
+        expect_bridge: use_bridge,
         managed_via_helper: true,
         mixed_port,
         clash_port,
@@ -824,5 +866,10 @@ mod tests {
         assert_eq!(s1.len(), 48);
         assert!(s1.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn job_guard_rejects_zero_pid() {
+        assert!(JobGuard::create_and_assign(0).is_err());
     }
 }

@@ -27,8 +27,8 @@ use crate::core_manager::{
     wait_for_core_ready, RunningCore,
 };
 use crate::helper_service::{
-    ensure_windows_firewall_rules_sync, query_helper_status, run_helper_service_dispatcher,
-    run_install_helper_elevated, send_helper_command, HelperRequest,
+    ensure_helper_started_if_installed, ensure_windows_firewall_rules_sync, query_helper_status,
+    resolve_protected_core_paths, run_install_helper_elevated, send_helper_command, HelperRequest,
 };
 use crate::network_monitor::NetworkChangeGuard;
 use crate::proxy_guard::{
@@ -79,6 +79,7 @@ impl Default for RuntimeState {
                 helper_service_installed: false,
                 helper_service_running: false,
                 wfp_killswitch_active: false,
+                wfp_emergency_lock: false,
                 xray_version: String::new(),
             },
             status: TunnelStatus {
@@ -178,8 +179,8 @@ impl SharedEngine {
         };
 
         let (helper_installed, helper_running) = query_helper_status();
-        let wfp_active = if self.wfp_guard.lock().await.is_some() {
-            true
+        let wfp_active = if let Some(ref guard) = *self.wfp_guard.lock().await {
+            guard.verify_active()
         } else if helper_running {
             send_helper_command(HelperRequest::QueryStatus)
                 .map(|r| r.ok && r.wfp_active)
@@ -205,6 +206,11 @@ impl SharedEngine {
             ("error".to_string(), msg, String::new())
         };
 
+        let is_running = {
+            let rt_existing = self.runtime.lock().await;
+            rt_existing.status.state == "running"
+        };
+
         let mut rt = self.runtime.lock().await;
         rt.engine = EngineMeta {
             phase,
@@ -220,6 +226,7 @@ impl SharedEngine {
             helper_service_installed: helper_installed,
             helper_service_running: helper_running,
             wfp_killswitch_active: wfp_active,
+            wfp_emergency_lock: wfp_active && !is_running,
             xray_version: xray_ver,
         };
         if !core_version.is_empty() {
@@ -227,20 +234,84 @@ impl SharedEngine {
         }
     }
 
-    pub async fn apply_wfp_killswitch(&self, enabled: bool) -> Result<bool, String> {
-        let singbox_path = self
-            .paths
-            .resolve_core_binary(CoreKind::SingBox)
-            .map(|p| p.display().to_string());
-        let xray_path = self
-            .paths
-            .resolve_core_binary(CoreKind::Xray)
-            .map(|p| p.display().to_string());
-        let app_path = std::env::current_exe()
-            .ok()
-            .map(|p| p.display().to_string());
-
+    pub async fn is_wfp_active_now(&self) -> bool {
+        if let Some(ref g) = *self.wfp_guard.lock().await {
+            if g.verify_active() {
+                return true;
+            }
+        }
         let (_, helper_running) = query_helper_status();
+        if helper_running {
+            return send_helper_command(HelperRequest::QueryStatus)
+                .map(|r| r.ok && r.wfp_active)
+                .unwrap_or(false);
+        }
+        false
+    }
+
+    pub async fn resolve_killswitch_endpoints(
+        &self,
+        prefs: &crate::types::AppPreferences,
+        profiles: &[crate::types::ServerProfile],
+        candidate_ids: &[i64],
+    ) -> Vec<String> {
+        let mut hosts_to_resolve: Vec<(String, u16)> = Vec::new();
+        for id in candidate_ids.iter().take(10) {
+            if let Some(p) = profiles.iter().find(|n| n.id == *id) {
+                let h = p.address.trim().to_string();
+                if !h.is_empty() && p.port > 0 {
+                    hosts_to_resolve.push((h, p.port));
+                }
+            }
+        }
+        if prefs.leak_guard.force_doh {
+            if let Ok(parsed) = url::Url::parse(&prefs.leak_guard.doh_url) {
+                if let Some(host) = parsed.host_str() {
+                    hosts_to_resolve.push((host.to_string(), parsed.port_or_known_default().unwrap_or(443)));
+                }
+            }
+        }
+
+        let mut endpoints: Vec<String> = Vec::new();
+        for (host, port) in hosts_to_resolve {
+            if endpoints.len() >= 24 {
+                break;
+            }
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                let s = std::net::SocketAddr::new(ip, port).to_string();
+                if !endpoints.contains(&s) {
+                    endpoints.push(s);
+                }
+                continue;
+            }
+            if let Ok(Ok(addrs)) = tokio::time::timeout(
+                std::time::Duration::from_millis(600),
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await
+            {
+                for addr in addrs.take(3) {
+                    let s = addr.to_string();
+                    if !endpoints.contains(&s) {
+                        endpoints.push(s);
+                    }
+                    if endpoints.len() >= 24 {
+                        break;
+                    }
+                }
+            }
+        }
+        endpoints
+    }
+
+    pub async fn apply_wfp_killswitch_with_endpoints(
+        &self,
+        enabled: bool,
+        expect_tun: bool,
+        server_endpoints: Vec<String>,
+    ) -> Result<bool, String> {
+        let include_xray = self.paths.resolve_core_binary(CoreKind::Xray).is_some();
+        let (_, helper_running) = ensure_helper_started_if_installed();
 
         if !enabled {
             {
@@ -251,13 +322,13 @@ impl SharedEngine {
                 let _ = send_helper_command(HelperRequest::SetKillSwitch {
                     enabled: false,
                     allow_lan: true,
-                    singbox_path,
-                    xray_path,
-                    app_path,
+                    server_endpoints: Vec::new(),
+                    include_xray: false,
                 });
             }
             let mut rt = self.runtime.lock().await;
             rt.engine.wfp_killswitch_active = false;
+            rt.engine.wfp_emergency_lock = false;
             return Ok(false);
         }
 
@@ -265,9 +336,8 @@ impl SharedEngine {
             let resp = send_helper_command(HelperRequest::SetKillSwitch {
                 enabled: true,
                 allow_lan: true,
-                singbox_path,
-                xray_path,
-                app_path,
+                server_endpoints,
+                include_xray,
             })?;
             if !resp.ok {
                 return Err(resp
@@ -276,6 +346,7 @@ impl SharedEngine {
             }
             let mut rt = self.runtime.lock().await;
             rt.engine.wfp_killswitch_active = resp.wfp_active;
+            rt.engine.wfp_emergency_lock = resp.wfp_active && rt.status.state != "running";
             return Ok(resp.wfp_active);
         }
 
@@ -286,20 +357,70 @@ impl SharedEngine {
             );
         }
 
+        let (protected_sb, protected_xr) = resolve_protected_core_paths();
+        let singbox_path = protected_sb.or_else(|| {
+            self.paths
+                .resolve_core_binary(CoreKind::SingBox)
+                .map(|p| p.display().to_string())
+        });
+        let xray_path = protected_xr.or_else(|| {
+            self.paths
+                .resolve_core_binary(CoreKind::Xray)
+                .map(|p| p.display().to_string())
+        });
+
+        let parsed_eps = crate::wfp_killswitch::parse_socket_addrs(&server_endpoints)?;
         let cfg = KillSwitchConfig {
             allow_lan: true,
             singbox_path,
             xray_path,
-            app_path,
+            server_endpoints: parsed_eps,
+            expect_tun_interface: expect_tun,
         };
-        let guard = wfp_killswitch::activate(&cfg)?;
+        // Activate new WFP guard BEFORE dropping previous guard -> atomic transition without fail-open gap
+        let new_guard = wfp_killswitch::activate(&cfg)?;
+        let verified = new_guard.verify_active();
         {
             let mut g = self.wfp_guard.lock().await;
-            *g = Some(guard);
+            *g = Some(new_guard);
         }
         let mut rt = self.runtime.lock().await;
-        rt.engine.wfp_killswitch_active = true;
-        Ok(true)
+        rt.engine.wfp_killswitch_active = verified;
+        rt.engine.wfp_emergency_lock = verified && rt.status.state != "running";
+        Ok(verified)
+    }
+
+    pub async fn apply_wfp_killswitch(&self, enabled: bool) -> Result<bool, String> {
+        if !enabled {
+            return self
+                .apply_wfp_killswitch_with_endpoints(false, false, Vec::new())
+                .await;
+        }
+        let (profiles, prefs) = {
+            let p = self.persisted.lock().await;
+            (p.profiles.clone(), p.preferences.clone())
+        };
+        let (running_id, standby_ids, expect_tun) = {
+            let rt = self.runtime.lock().await;
+            (
+                rt.status.running_id.or(None),
+                rt.standby_ids.clone(),
+                rt.status.tun_active || prefs.mode.eq_ignore_ascii_case("tun"),
+            )
+        };
+        let mut ids = Vec::new();
+        if let Some(rid) = running_id {
+            ids.push(rid);
+        }
+        if let Some(bid) = prefs.relay_bridge_profile_id {
+            ids.push(bid);
+        }
+        ids.extend(standby_ids);
+        let endpoints = self
+            .resolve_killswitch_endpoints(&prefs, &profiles, &ids)
+            .await;
+        self.apply_wfp_killswitch_with_endpoints(true, expect_tun, endpoints)
+            .await
     }
 
     pub async fn persist_now(&self) {
@@ -352,9 +473,11 @@ impl SharedEngine {
         }
     }
 
-    pub async fn disconnect_locked(&self) -> Result<(), String> {
+    async fn stop_core_internal(&self, disable_wfp: bool) -> Result<(), String> {
         self.cancel_active_ai_check().await;
-        let _ = self.apply_wfp_killswitch(false).await;
+        if disable_wfp {
+            let _ = self.apply_wfp_killswitch(false).await;
+        }
         {
             let mut core_guard = self.core.lock().await;
             if let Some(mut running) = core_guard.take() {
@@ -372,6 +495,11 @@ impl SharedEngine {
         }
 
         self.is_connected.store(false, Ordering::SeqCst);
+        let wfp_still_locked = if disable_wfp {
+            false
+        } else {
+            self.is_wfp_active_now().await
+        };
 
         {
             let mut rt = self.runtime.lock().await;
@@ -385,6 +513,8 @@ impl SharedEngine {
             rt.system_proxy_active = false;
             rt.proxy_endpoint = "127.0.0.1:0".into();
             rt.clash_api_endpoint.clear();
+            rt.engine.wfp_killswitch_active = wfp_still_locked;
+            rt.engine.wfp_emergency_lock = wfp_still_locked;
         }
 
         {
@@ -395,12 +525,26 @@ impl SharedEngine {
         Ok(())
     }
 
+    pub async fn disconnect_locked(&self) -> Result<(), String> {
+        self.stop_core_internal(true).await
+    }
+
     pub async fn disconnect_inner(&self) -> Result<(), String> {
         let _op = self.connect_op_lock.lock().await;
         self.disconnect_locked().await
     }
 
     pub async fn connect_locked(&self, profile_id: i64) -> Result<(), String> {
+        let preserve_wfp = self.is_wfp_active_now().await;
+        self.connect_preserving_wfp_locked(profile_id, preserve_wfp)
+            .await
+    }
+
+    pub async fn connect_preserving_wfp_locked(
+        &self,
+        profile_id: i64,
+        preserve_wfp: bool,
+    ) -> Result<(), String> {
         let (profiles, prefs) = {
             let p = self.persisted.lock().await;
             (p.profiles.clone(), p.preferences.clone())
@@ -433,7 +577,11 @@ impl SharedEngine {
         let xray_bin = self.paths.resolve_core_binary(CoreKind::Xray);
 
         let want_tun = prefs.mode.eq_ignore_ascii_case("tun");
-        let (_, helper_running) = query_helper_status();
+        let (_, helper_running) = if want_tun || prefs.leak_guard.kill_switch_strict {
+            ensure_helper_started_if_installed()
+        } else {
+            query_helper_status()
+        };
 
         if want_tun && !is_process_elevated() && !helper_running {
             return Err(
@@ -558,15 +706,16 @@ impl SharedEngine {
         let clash_secret = generate_session_secret()?;
         let xray_bridge_cfg_path = self.paths.data_dir.join("runtime-xray-bridge.json");
 
-        // Ensure Windows Firewall allows outbound/inbound packets cleanly without popup prompts
+        // Ensure Windows Firewall allows outbound core packets cleanly without popup prompts
         let sb_str = singbox_bin.as_ref().map(|p| p.display().to_string());
         let xr_str = xray_bin.as_ref().map(|p| p.display().to_string());
         if is_process_elevated() {
-            ensure_windows_firewall_rules_sync(sb_str.as_deref(), xr_str.as_deref());
+            if let Err(e) = ensure_windows_firewall_rules_sync(sb_str.as_deref(), xr_str.as_deref()) {
+                push_log(&self.logs, format!("Windows Firewall warning: {e}"));
+            }
         } else if helper_running {
             let _ = send_helper_command(HelperRequest::EnsureFirewall {
-                singbox_path: sb_str,
-                xray_path: xr_str,
+                include_xray: xray_bin.is_some(),
             });
         }
 
@@ -773,8 +922,34 @@ impl SharedEngine {
             }
         }
 
-        // Stop any existing tunnel cleanly now that the new config is verified
-        self.disconnect_locked().await?;
+        // Resolve VPN endpoints BEFORE swapping tunnel if Kill Switch is active/enabled
+        let mut ks_candidate_ids = vec![profile_id];
+        if let Some(ref b) = bridge_profile {
+            ks_candidate_ids.push(b.id);
+        }
+        match &plan {
+            LaunchPlan::SingBoxOnly { standby_ids, .. }
+            | LaunchPlan::XrayProxyOnly { standby_ids, .. }
+            | LaunchPlan::XrayTunBridge { standby_ids, .. } => {
+                ks_candidate_ids.extend(standby_ids.iter().copied());
+            }
+        }
+        let ks_endpoints = if preserve_wfp || prefs.leak_guard.kill_switch_strict {
+            self.resolve_killswitch_endpoints(&prefs, &profiles, &ks_candidate_ids)
+                .await
+        } else {
+            Vec::new()
+        };
+
+        // Pre-authorize new endpoints in WFP BEFORE stopping previous core when preserve_wfp is true
+        if preserve_wfp {
+            let _ = self
+                .apply_wfp_killswitch_with_endpoints(true, want_tun, ks_endpoints.clone())
+                .await;
+        }
+
+        // Stop any existing tunnel cleanly now that the new config is verified (keeping WFP locked if preserve_wfp)
+        self.stop_core_internal(!preserve_wfp).await?;
 
         let client = build_local_api_client();
         let use_helper_for_tun = want_tun && helper_running && !is_process_elevated();
@@ -801,10 +976,9 @@ impl SharedEngine {
                         let proc_res = if use_helper_for_tun {
                             spawn_helper_managed_core(
                                 CoreKind::SingBox,
-                                bin,
                                 &self.paths.runtime_config_file,
                                 cfg,
-                                None,
+                                false,
                                 None,
                                 None,
                                 mixed_port,
@@ -869,10 +1043,9 @@ impl SharedEngine {
                         let proc_res = if use_helper_for_tun {
                             spawn_helper_managed_core(
                                 CoreKind::SingBox,
-                                singbox_bin,
                                 &self.paths.runtime_config_file,
                                 singbox_cfg,
-                                Some(xray_bin),
+                                true,
                                 Some(&xray_bridge_cfg_path),
                                 Some(xray_cfg),
                                 mixed_port,
@@ -897,7 +1070,21 @@ impl SharedEngine {
                     }
                 };
 
-                let mut proc = res.0?;
+                let mut proc = match res.0 {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if preserve_wfp && self.is_wfp_active_now().await {
+                            let mut rt = self.runtime.lock().await;
+                            rt.engine.wfp_killswitch_active = true;
+                            rt.engine.wfp_emergency_lock = true;
+                            rt.status.degraded = Some(
+                                "WFP emergency lock active after core start error — non-tunnel traffic stays blocked until reconnect or Disconnect"
+                                    .to_string(),
+                            );
+                        }
+                        return Err(e);
+                    }
+                };
                 match wait_for_core_ready(&mut proc, &client, &self.logs, 7000).await {
                     Ok(()) => break (proc, res.1, res.2),
                     Err(e) => {
@@ -962,6 +1149,15 @@ impl SharedEngine {
                             );
                             continue;
                         }
+                        if preserve_wfp && self.is_wfp_active_now().await {
+                            let mut rt = self.runtime.lock().await;
+                            rt.engine.wfp_killswitch_active = true;
+                            rt.engine.wfp_emergency_lock = true;
+                            rt.status.degraded = Some(
+                                "WFP emergency lock active after connection error — non-tunnel traffic stays blocked until reconnect or Disconnect"
+                                    .to_string(),
+                            );
+                        }
                         if want_tun {
                             return Err(format!(
                                 "TUN mode failed to start (Administrator privileges or SutemiHelper + wintun.dll required): {e}"
@@ -1014,15 +1210,28 @@ impl SharedEngine {
             rt.system_proxy_active = sys_proxy_active;
             rt.proxy_endpoint = endpoint;
             rt.clash_api_endpoint = clash_ep;
+            rt.engine.wfp_emergency_lock = false;
         }
 
         self.is_connected.store(true, Ordering::SeqCst);
 
         if prefs.leak_guard.kill_switch_strict {
-            if let Err(e) = self.apply_wfp_killswitch(true).await {
-                push_log(&self.logs, format!("WFP Kill Switch skipped: {e}"));
-            } else {
-                push_log(&self.logs, "WFP Kill Switch engaged (sutemi-tun0 & core binaries locked)");
+            match self
+                .apply_wfp_killswitch_with_endpoints(true, want_tun, ks_endpoints)
+                .await
+            {
+                Ok(active) if active => {
+                    push_log(
+                        &self.logs,
+                        "WFP Kill Switch engaged (sutemi-tun0 & scoped server endpoints locked)",
+                    );
+                }
+                Ok(_) | Err(_) => {
+                    let msg = "Strict WFP Kill Switch could not verify active rules; check Helper Service status".to_string();
+                    push_log(&self.logs, &msg);
+                    let mut rt = self.runtime.lock().await;
+                    rt.status.degraded = Some(msg);
+                }
             }
         }
 
@@ -1097,12 +1306,13 @@ fn setup_tray(app: &AppHandle, engine: Arc<SharedEngine>) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 1. Windows Service entry point (`--helper-service`)
+    // 1. Sutemi GUI binary must never act as a Windows Service host (dedicated SutemiHelperService.exe owns SCM role)
     if std::env::args().any(|a| a == "--helper-service") {
-        std::process::exit(run_helper_service_dispatcher());
+        eprintln!("Refusing --helper-service on sutemi.exe; use SutemiHelperService.exe.");
+        std::process::exit(1);
     }
 
-    // 2. Elevated one-time Helper Service installer (`--install-helper`)
+    // 2. Elevated one-time Helper Service installer (`--install-helper`) installs SutemiHelperService.exe in Program Files
     if std::env::args().any(|a| a == "--install-helper") {
         std::process::exit(run_install_helper_elevated());
     }
@@ -1161,7 +1371,7 @@ pub fn run() {
             let handle_init = app.handle().clone();
             let eng_init = Arc::clone(&engine);
             tauri::async_runtime::spawn(async move {
-                if enable_tun_arg && (is_process_elevated() || query_helper_status().1) && eng_init.paths.has_wintun() {
+                if enable_tun_arg && (is_process_elevated() || ensure_helper_started_if_installed().1) && eng_init.paths.has_wintun() {
                     {
                         let mut p = eng_init.persisted.lock().await;
                         p.preferences.mode = "tun".into();
@@ -1248,9 +1458,8 @@ pub fn run() {
                 let _ = send_helper_command(HelperRequest::SetKillSwitch {
                     enabled: false,
                     allow_lan: true,
-                    singbox_path: None,
-                    xray_path: None,
-                    app_path: None,
+                    server_endpoints: Vec::new(),
+                    include_xray: false,
                 });
             }
             restore_proxy_emergency_sync();

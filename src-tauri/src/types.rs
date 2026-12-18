@@ -454,6 +454,8 @@ pub struct EngineMeta {
     #[serde(default)]
     pub wfp_killswitch_active: bool,
     #[serde(default)]
+    pub wfp_emergency_lock: bool,
+    #[serde(default)]
     pub xray_version: String,
 }
 

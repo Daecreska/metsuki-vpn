@@ -555,7 +555,7 @@ pub fn build_singbox_config(
 
 /// Builds a clean, high-performance sing-box configuration strictly compatible with the active core version:
 /// - Never emits 1.12+ fields (e.g., `fragment`) when running on `sing-box 1.11.x`.
-/// - Uses `"stack": "gvisor"` + high MTU (`prefs.tun_mtu` or `9000`) on Windows sing-box 1.11.x TUN.
+/// - Uses `"stack": "gvisor"` + safe clamped MTU (`prefs.tun_mtu` clamped `1280..=1500`, default `1400`) on Windows sing-box 1.11.x TUN.
 /// - Supports Relay Bridge chaining (`detour`), Smart Bypass / AI-Only routing, Opt-In Mux, and Leak Guard.
 pub fn build_singbox_config_with_opts(
     profiles: &[ServerProfile],
@@ -656,8 +656,8 @@ pub fn build_singbox_config_with_opts(
     if tun_enabled {
         let mtu = prefs
             .tun_mtu
-            .filter(|&m| (1280..=9000).contains(&m))
-            .unwrap_or(9000);
+            .map(|m| m.clamp(1280, 1500))
+            .unwrap_or(1400);
         let mut tun = Map::new();
         tun.insert("type".into(), json!("tun"));
         tun.insert("tag".into(), json!("tun-in"));
@@ -880,8 +880,8 @@ pub fn build_xray_tun_bridge_singbox_config(
 ) -> Value {
     let mtu = prefs
         .tun_mtu
-        .filter(|&m| (1280..=9000).contains(&m))
-        .unwrap_or(9000);
+        .map(|m| m.clamp(1280, 1500))
+        .unwrap_or(1400);
     let mut tun = Map::new();
     tun.insert("type".into(), json!("tun"));
     tun.insert("tag".into(), json!("tun-in"));
@@ -1042,17 +1042,13 @@ fn build_xray_outbound_for_profile(
         .and_then(|t| t.get("type"))
         .and_then(|v| v.as_str())
         .unwrap_or("tcp");
-    let net = match net_raw.to_ascii_lowercase().as_str() {
+    let net_lower = net_raw.to_ascii_lowercase();
+    let net = match net_lower.as_str() {
         "splithttp" => "xhttp",
         "h2" | "http" => "h2",
         "websocket" => "ws",
-        other => {
-            if other.is_empty() {
-                "tcp"
-            } else {
-                other
-            }
-        }
+        "" => "tcp",
+        other => other,
     };
     stream_settings.insert("network".into(), json!(net));
 
@@ -1540,7 +1536,7 @@ mod tests {
     use crate::parser::parse_single_uri;
 
     #[test]
-    fn singbox_111_config_has_no_deprecated_or_112_fields_and_uses_gvisor_mtu9000() {
+    fn singbox_111_config_has_no_deprecated_or_112_fields_and_uses_gvisor_mtu1400() {
         let parsed = parse_single_uri(
             "vless://11111111-1111-1111-1111-111111111111@vpn.example.com:443?security=tls&sni=vpn.example.com#DE%20Test"
         ).unwrap();
@@ -1570,7 +1566,7 @@ mod tests {
         assert!(tun.get("inet4_address").is_none());
         assert_eq!(tun["address"][0], "172.19.0.1/30");
         assert_eq!(tun["stack"], "gvisor");
-        assert_eq!(tun["mtu"], 9000);
+        assert_eq!(tun["mtu"], 1400);
 
         let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
         let bootstrap = dns_servers.iter().find(|s| s["tag"] == "dns-bootstrap").unwrap();
@@ -1741,7 +1737,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg_graceful["outbounds"][0]["interrupt_exist_connections"], false);
-        assert_eq!(cfg_graceful["inbounds"][1]["mtu"], 9000);
+        assert_eq!(cfg_graceful["inbounds"][1]["mtu"], 1400);
         assert_eq!(cfg_graceful["outbounds"][1]["mtu"], 1420);
 
         prefs.failover_mode = "aggressive".to_string();

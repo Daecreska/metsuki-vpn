@@ -1,10 +1,13 @@
 use crate::ai_radar::{measure_tunnel_speed, run_ai_trust_radar};
 use crate::cdn_optimizer::{
-    apply_optimized_cdn_ips, benchmark_anycast_ips, rollback_cdn_ips, CdnOptimizeReport,
+    apply_optimized_cdn_ips_with_providers, benchmark_anycast_ips, resolve_profile_cdn_providers,
+    rollback_cdn_ips, CdnOptimizeReport,
 };
 use crate::core_manager::{is_process_elevated, push_log, relaunch_as_admin};
 use crate::country::country_tier_score;
-use crate::helper_service::{install_helper_service_with_uac, query_helper_status};
+use crate::helper_service::{
+    ensure_helper_started_if_installed, install_helper_service_with_uac, query_helper_status,
+};
 use crate::network_doctor::run_network_doctor;
 use crate::network_probe::{race_top_candidates, run_latency_scan, run_speed_ip_scan};
 use crate::parser::{
@@ -199,7 +202,11 @@ pub async fn app_set_mode(
     if normalized == "tun" && !engine.paths.has_wintun() {
         return Err("TUN Mode requires wintun.dll in runtime/core/. Run setup.ps1.".into());
     }
-    let (_, helper_running) = query_helper_status();
+    let (_, helper_running) = if normalized == "tun" {
+        ensure_helper_started_if_installed()
+    } else {
+        query_helper_status()
+    };
     if normalized == "tun" && !is_process_elevated() && !helper_running {
         return Err(
             "TUN_REQUIRES_ADMIN: Administrator privileges or SutemiHelper service are required for TUN Mode. Install Helper Service in Settings or click 'Restart as Administrator'."
@@ -562,12 +569,31 @@ pub async fn app_add_builtin(
             let rt = engine.runtime.lock().await;
             rt.status.running_id
         };
+        let mut preserved_originals: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for existing in p.profiles.iter().filter(|n| n.group_id == gid) {
+            if !existing.original_address.is_empty() && existing.original_address != existing.address {
+                preserved_originals
+                    .insert(profile_dedup_key(existing), existing.original_address.clone());
+                let mut as_orig = existing.clone();
+                as_orig.address = existing.original_address.clone();
+                preserved_originals
+                    .insert(profile_dedup_key(&as_orig), existing.original_address.clone());
+            }
+        }
         p.profiles
             .retain(|n| n.group_id != gid || Some(n.id) == running_id);
 
         for mut prof in result.profiles {
             prof.id = p.next_profile_id;
             prof.group_id = gid;
+            if prof.original_address.is_empty() {
+                if let Some(orig) = preserved_originals.get(&profile_dedup_key(&prof)) {
+                    prof.original_address = orig.clone();
+                } else {
+                    prof.original_address = prof.address.clone();
+                }
+            }
             p.next_profile_id += 1;
             p.profiles.push(prof);
         }
@@ -1172,7 +1198,7 @@ pub async fn app_apply_doctor_profile(
             p.preferences.leak_guard.dpi_bypass_fragment = frag;
         }
         if let Some(mtu) = tun_mtu {
-            p.preferences.tun_mtu = Some(mtu.clamp(1280, 9000));
+            p.preferences.tun_mtu = Some(mtu.clamp(1280, 1500));
         }
     }
     engine.persist_now().await;
@@ -1211,10 +1237,49 @@ pub async fn app_optimize_cdn_ips(
         return Err("No healthy CDN Anycast IPs responded during probe".into());
     }
 
-    let best_slice: Vec<_> = benchmarks.iter().take(5).cloned().collect();
-    let updated_profiles = {
+    let profiles_for_dns = {
+        let p = engine.persisted.lock().await;
+        p.profiles.clone()
+    };
+    let detected_providers = resolve_profile_cdn_providers(&profiles_for_dns).await;
+
+    let mut best_slice: Vec<_> = benchmarks
+        .iter()
+        .filter(|b| b.provider == crate::cdn_optimizer::CdnProvider::Cloudflare)
+        .take(4)
+        .cloned()
+        .collect();
+    best_slice.extend(
+        benchmarks
+            .iter()
+            .filter(|b| b.provider == crate::cdn_optimizer::CdnProvider::Fastly)
+            .take(3)
+            .cloned(),
+    );
+    if best_slice.is_empty() {
+        best_slice = benchmarks.iter().take(5).cloned().collect();
+    }
+
+    let (updated_profiles, prev_snapshots) = {
         let mut p = engine.persisted.lock().await;
-        apply_optimized_cdn_ips(&mut p.profiles, &best_slice)
+        let snaps: Vec<(i64, String, String, serde_json::Value)> = p
+            .profiles
+            .iter()
+            .map(|n| {
+                (
+                    n.id,
+                    n.address.clone(),
+                    n.original_address.clone(),
+                    n.singbox_outbound.clone(),
+                )
+            })
+            .collect();
+        let count = apply_optimized_cdn_ips_with_providers(
+            &mut p.profiles,
+            &best_slice,
+            &detected_providers,
+        );
+        (count, snaps)
     };
 
     engine.persist_now().await;
@@ -1222,8 +1287,8 @@ pub async fn app_optimize_cdn_ips(
     push_log(
         &engine.logs,
         format!(
-            "Accelerate CDN complete: {healthy_ips}/{tested_ips} clean IPs, best {} ({} ms, {:.1} Mbps), updated {updated_profiles} CDN profiles",
-            best_slice[0].ip, best_slice[0].rtt_ms, best_slice[0].mbps
+            "Accelerate CDN complete: {healthy_ips}/{tested_ips} clean IPs, best {} ({:?}, {} ms, {:.1} Mbps), updated {updated_profiles} matched CDN profiles",
+            best_slice[0].ip, best_slice[0].provider, best_slice[0].rtt_ms, best_slice[0].mbps
         ),
     );
 
@@ -1238,7 +1303,38 @@ pub async fn app_optimize_cdn_ips(
     if updated_profiles > 0 {
         if let Some(id) = running_id {
             let _op = engine.connect_op_lock.lock().await;
-            let _ = engine.connect_locked(id).await;
+            if let Err(err) = engine.connect_locked(id).await {
+                {
+                    let mut p = engine.persisted.lock().await;
+                    for (pid, addr, orig, ob) in &prev_snapshots {
+                        if let Some(node) = p.profiles.iter_mut().find(|n| n.id == *pid) {
+                            node.address = addr.clone();
+                            node.original_address = orig.clone();
+                            node.singbox_outbound = ob.clone();
+                        }
+                    }
+                }
+                engine.persist_now().await;
+                push_log(
+                    &engine.logs,
+                    format!("CDN IP reconnect failed ({err}); rolled back to previous addresses"),
+                );
+                let restore_note = match engine.connect_locked(id).await {
+                    Ok(()) => "previous tunnel restored".to_string(),
+                    Err(restore_err) => {
+                        push_log(
+                            &engine.logs,
+                            format!("Rollback reconnect also failed: {restore_err}"),
+                        );
+                        format!("rollback reconnect also failed: {restore_err}")
+                    }
+                };
+                let snap = engine.build_snapshot(None).await;
+                let _ = app.emit("app:state-changed", &snap);
+                return Err(format!(
+                    "Optimized CDN IP failed connection verification ({err}); rolled back ({restore_note})"
+                ));
+            }
         }
     }
 
@@ -1367,7 +1463,7 @@ pub async fn app_update_preferences(
             p.preferences.leak_guard.kill_switch_strict = ks;
         }
         if let Some(mtu) = tun_mtu {
-            p.preferences.tun_mtu = Some(mtu.clamp(1280, 9000));
+            p.preferences.tun_mtu = Some(mtu.clamp(1280, 1500));
         }
         if let Some(fm) = failover_mode {
             p.preferences.failover_mode = normalize_failover_mode(&fm);
@@ -1402,7 +1498,11 @@ pub async fn app_toggle_kill_switch(
     engine: State<'_, Arc<SharedEngine>>,
     enabled: bool,
 ) -> Result<FullSnapshot, String> {
-    let (_, helper_running) = query_helper_status();
+    let (_, helper_running) = if enabled {
+        ensure_helper_started_if_installed()
+    } else {
+        query_helper_status()
+    };
     if enabled && !is_process_elevated() && !helper_running {
         return Err(
             "WFP Kill Switch requires SutemiHelper service or Administrator privileges.".into(),

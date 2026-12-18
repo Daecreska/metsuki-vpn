@@ -161,6 +161,16 @@ jobs:
             Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Build & stage SutemiHelperService.exe into runtime/core/
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --manifest-path src-tauri/Cargo.toml --bin SutemiHelperService
+          if ($LASTEXITCODE -ne 0) { throw "SutemiHelperService build failed with exit code $LASTEXITCODE" }
+          $helperExe = "src-tauri\target\release\SutemiHelperService.exe"
+          if (-not (Test-Path $helperExe)) { throw "Missing built $helperExe" }
+          Copy-Item -LiteralPath $helperExe -Destination "runtime\core\SutemiHelperService.exe" -Force
+
       - name: Run cargo check, clippy & unit tests
         shell: pwsh
         run: |
@@ -189,11 +199,14 @@ jobs:
           if (($nsiText -notmatch "sing-box\.exe") -and ($nsiText -notmatch "runtime[\\/]core")) {
             throw "NSIS installer script does not reference runtime/core or sing-box.exe! Check bundle.resources in src-tauri/tauri.conf.json."
           }
+          if ($nsiText -notmatch "SutemiHelperService\.exe" -and ($nsiText -notmatch "runtime[\\/]core")) {
+            throw "NSIS installer script does not reference SutemiHelperService.exe!"
+          }
           $exe = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $exe) {
             throw "NSIS installer .exe was not generated under src-tauri\target\release\bundle\nsis"
           }
-          Write-Host "Verified runtime/core bundle inside $($nsi.FullName) -> $($exe.Name)."
+          Write-Host "Verified runtime/core + SutemiHelperService bundle inside $($nsi.FullName) -> $($exe.Name)."
 
       - name: Upload Windows NSIS installer (.exe)
         uses: actions/upload-artifact@v4

@@ -390,6 +390,42 @@ async fn check_tls_sni_dpi() -> (DoctorCheckItem, bool) {
     }
 }
 
+const TUN_ENCAP_OVERHEAD_BYTES: u16 = 80;
+
+pub fn calculate_recommended_tun_mtu(effective_l3_mtu: u16) -> u16 {
+    effective_l3_mtu
+        .saturating_sub(TUN_ENCAP_OVERHEAD_BYTES)
+        .clamp(1280, 1420)
+}
+
+#[cfg(windows)]
+fn query_default_interface_mtu() -> Option<u16> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetBestInterface, GetIpInterfaceEntry, MIB_IPINTERFACE_ROW,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    unsafe {
+        let dest = u32::from_ne_bytes([1, 1, 1, 1]);
+        let mut if_idx: u32 = 0;
+        if GetBestInterface(dest, &mut if_idx) != 0 || if_idx == 0 {
+            return None;
+        }
+        let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+        row.Family = AF_INET as u16;
+        row.InterfaceIndex = if_idx;
+        if GetIpInterfaceEntry(&mut row) != 0 || row.NlMtu == 0 {
+            return None;
+        }
+        Some((row.NlMtu as u16).clamp(576, 9000))
+    }
+}
+
+#[cfg(not(windows))]
+fn query_default_interface_mtu() -> Option<u16> {
+    None
+}
+
 #[cfg(windows)]
 fn icmp_df_probe_ipv4(payload_len: usize) -> bool {
     use std::ffi::c_void;
@@ -403,109 +439,204 @@ fn icmp_df_probe_ipv4(payload_len: usize) -> bool {
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             return false;
         }
-        let dest_addr = u32::from_ne_bytes([1, 1, 1, 1]);
+        let targets = [
+            u32::from_ne_bytes([1, 1, 1, 1]),
+            u32::from_ne_bytes([8, 8, 8, 8]),
+        ];
         let req_data = vec![b'S'; payload_len];
         let mut opts: IP_OPTION_INFORMATION = std::mem::zeroed();
         opts.Ttl = 64;
         opts.Flags = 0x02; // IP_FLAG_DF (Don't Fragment)
         let mut reply_buf = vec![0u8; payload_len + 256];
-        let replies = IcmpSendEcho(
-            handle,
-            dest_addr,
-            req_data.as_ptr() as *const c_void,
-            req_data.len() as u16,
-            &opts,
-            reply_buf.as_mut_ptr() as *mut c_void,
-            reply_buf.len() as u32,
-            900,
-        );
+
+        let mut passed = false;
+        for dest_addr in targets {
+            let replies = IcmpSendEcho(
+                handle,
+                dest_addr,
+                req_data.as_ptr() as *const c_void,
+                req_data.len() as u16,
+                &opts,
+                reply_buf.as_mut_ptr() as *mut c_void,
+                reply_buf.len() as u32,
+                800,
+            );
+            if replies > 0 {
+                passed = true;
+                break;
+            }
+        }
         IcmpCloseHandle(handle);
-        replies > 0
+        passed
+    }
+}
+
+async fn check_https_data_plane_fallback() -> bool {
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .connect_timeout(Duration::from_millis(1500))
+        .build()
+        .unwrap_or_else(|_| Client::new());
+
+    // Fetch a >16KB payload over HTTPS to verify real TCP MSS/PMTUD data plane works when ICMP is filtered
+    match client
+        .get("https://speed.cloudflare.com/__down?bytes=32768")
+        .header("User-Agent", "Sutemi-Doctor/2.0")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .bytes()
+            .await
+            .map(|b| b.len() >= 16384)
+            .unwrap_or(false),
+        _ => false,
     }
 }
 
 async fn check_path_mtu() -> (DoctorCheckItem, Option<u16>) {
+    let started = Instant::now();
     #[cfg(windows)]
-    {
-        let started = Instant::now();
-        let probe = tokio::task::spawn_blocking(|| {
-            if icmp_df_probe_ipv4(1472) {
-                Some(1500u16)
-            } else if icmp_df_probe_ipv4(1452) {
-                Some(1480u16)
-            } else if icmp_df_probe_ipv4(1392) {
-                Some(1420u16)
-            } else {
-                None
+    let (iface_mtu, probed_l3) = tokio::task::spawn_blocking(|| {
+        let if_mtu = query_default_interface_mtu();
+        let df_steps: &[(usize, u16)] = &[
+            (1472, 1500),
+            (1452, 1480),
+            (1392, 1420),
+            (1332, 1360),
+            (1252, 1280),
+        ];
+        let mut passed_l3 = None;
+        for &(icmp_payload, l3_mtu) in df_steps {
+            if let Some(m) = if_mtu {
+                if l3_mtu > m {
+                    continue;
+                }
             }
-        })
-        .await
-        .ok()
-        .flatten();
-        let ms = started.elapsed().as_millis().max(1) as u64;
+            if icmp_df_probe_ipv4(icmp_payload) {
+                passed_l3 = Some(l3_mtu);
+                break;
+            }
+        }
+        (if_mtu, passed_l3)
+    })
+    .await
+    .unwrap_or((None, None));
 
-        match probe {
-            Some(1500) => (
+    #[cfg(not(windows))]
+    let (iface_mtu, probed_l3): (Option<u16>, Option<u16>) = (query_default_interface_mtu(), None);
+
+    let https_bulk_ok = if probed_l3.is_none() {
+        check_https_data_plane_fallback().await
+    } else {
+        true
+    };
+    let ms = started.elapsed().as_millis().max(1) as u64;
+
+    if let Some(l3_pmtu) = probed_l3 {
+        let effective_l3 = iface_mtu.map(|m| m.min(l3_pmtu)).unwrap_or(l3_pmtu);
+        let rec_tun = calculate_recommended_tun_mtu(effective_l3);
+        let if_note = iface_mtu
+            .map(|m| format!("Adapter MTU {m}, "))
+            .unwrap_or_default();
+        return match effective_l3 {
+            1500..=u16::MAX => (
                 DoctorCheckItem {
                     id: "pmtu".into(),
                     title: "Path MTU Discovery (DF)".into(),
                     status: "ok".into(),
-                    summary: "Path MTU 1500 verified (Optimal)".into(),
-                    detail: "1472-byte ICMP DF probe to 1.1.1.1 passed cleanly. High-throughput TUN MTU 9000 supported.".into(),
+                    summary: format!("Path MTU {effective_l3} verified → TUN MTU {rec_tun}"),
+                    detail: format!(
+                        "{if_note}1472-byte ICMP DF probe passed. Recommending TUN MTU {rec_tun} (leaves {TUN_ENCAP_OVERHEAD_BYTES}B headroom for encrypted tunnel headers)."
+                    ),
                     latency_ms: Some(ms),
                 },
-                Some(9000),
+                Some(rec_tun),
             ),
-            Some(1480) => (
+            1480 => (
                 DoctorCheckItem {
                     id: "pmtu".into(),
                     title: "Path MTU Discovery (DF)".into(),
                     status: "warn".into(),
-                    summary: "PPPoE Link detected (Path MTU 1480)".into(),
-                    detail: "1472-byte DF dropped, 1452 passed. Recommending TUN MTU 1420 to eliminate PPPoE fragmentation.".into(),
+                    summary: format!("PPPoE Link (Path MTU 1480) → TUN MTU {rec_tun}"),
+                    detail: format!(
+                        "{if_note}1472B DF dropped, 1452B passed. Recommending TUN MTU {rec_tun} to prevent PPPoE fragmentation."
+                    ),
                     latency_ms: Some(ms),
                 },
-                Some(1420),
+                Some(rec_tun),
             ),
-            Some(1420) => (
+            1360..=1479 => (
                 DoctorCheckItem {
                     id: "pmtu".into(),
                     title: "Path MTU Discovery (DF)".into(),
                     status: "warn".into(),
-                    summary: "Restricted LTE/VPN Path MTU 1420 detected".into(),
-                    detail: "Recommending TUN MTU 1360 to avoid silent DF blackhole stalls on video & large TLS packets.".into(),
+                    summary: format!("Constrained Path MTU {effective_l3} → TUN MTU {rec_tun}"),
+                    detail: format!(
+                        "{if_note}Recommending TUN MTU {rec_tun} to prevent silent DF blackhole stalls on LTE/encapsulated links."
+                    ),
                     latency_ms: Some(ms),
                 },
-                Some(1360),
+                Some(rec_tun),
             ),
             _ => (
                 DoctorCheckItem {
                     id: "pmtu".into(),
                     title: "Path MTU Discovery (DF)".into(),
                     status: "warn".into(),
-                    summary: "ICMP DF probe filtered or MTU < 1420".into(),
-                    detail: "Recommending conservative TUN MTU 1380 for stability across restrictive uplinks.".into(),
+                    summary: format!("Minimal Path MTU {effective_l3} → TUN MTU {rec_tun}"),
+                    detail: format!(
+                        "{if_note}Recommending conservative TUN MTU {rec_tun}."
+                    ),
                     latency_ms: Some(ms),
                 },
-                Some(1380),
+                Some(rec_tun),
             ),
-        }
+        };
     }
 
-    #[cfg(not(windows))]
-    {
-        (
+    if let Some(m) = iface_mtu {
+        let rec_tun = calculate_recommended_tun_mtu(m.min(1480));
+        let detail = if https_bulk_ok {
+            format!(
+                "Local interface MTU is {m}; ICMP DF probes were filtered by ISP, while multi-segment HTTPS transfer succeeded. Recommending safe TUN MTU {rec_tun}."
+            )
+        } else {
+            format!(
+                "Local interface MTU is {m}; ICMP DF probes and large HTTPS transfer were impaired. Recommending conservative TUN MTU {rec_tun}."
+            )
+        };
+        return (
             DoctorCheckItem {
                 id: "pmtu".into(),
                 title: "Path MTU Discovery (DF)".into(),
-                status: "ok".into(),
-                summary: "Standard Ethernet Path MTU assumed".into(),
-                detail: "ICMP Don't-Fragment probing runs natively via Win32 IP Helper on Windows.".into(),
-                latency_ms: None,
+                status: "warn".into(),
+                summary: format!("ICMP DF filtered (Adapter MTU {m}) → TUN MTU {rec_tun}"),
+                detail,
+                latency_ms: Some(ms),
             },
-            Some(9000),
-        )
+            Some(rec_tun),
+        );
     }
+
+    let summary = if https_bulk_ok {
+        "Data-plane HTTPS transfer OK · TUN MTU 1400".into()
+    } else {
+        "Conservative TUN MTU 1360 recommended".into()
+    };
+    let rec_tun = if https_bulk_ok { 1400 } else { 1360 };
+    (
+        DoctorCheckItem {
+            id: "pmtu".into(),
+            title: "Path MTU Discovery (DF)".into(),
+            status: if cfg!(windows) { "warn".into() } else { "ok".into() },
+            summary,
+            detail: "ICMP Don't-Fragment probing runs natively via Win32 IP Helper on Windows; overhead-safe TUN MTU selected.".into(),
+            latency_ms: Some(ms),
+        },
+        Some(rec_tun),
+    )
 }
 
 fn check_windows_proxy_and_core(
@@ -613,7 +744,7 @@ pub async fn run_network_doctor(
         actions.push("Standard single-tunnel routing ready (all traffic encrypted, LAN direct)".into());
     }
     if let Some(mtu) = rec_mtu {
-        if mtu < 9000 {
+        if mtu < 1420 {
             actions.push(format!("Clamp TUN MTU to {mtu} to avoid uplink fragmentation"));
         }
     }
@@ -681,5 +812,14 @@ mod tests {
         let bad_scid = [0u8; 8];
         assert!(!is_valid_quic_response(&vn, &bad_scid));
         assert!(!is_valid_quic_response(&[0x40, 0, 0, 0, 1], &scid));
+    }
+
+    #[test]
+    fn recommended_tun_mtu_accounts_for_encap_overhead_and_clamps() {
+        assert_eq!(calculate_recommended_tun_mtu(1500), 1420);
+        assert_eq!(calculate_recommended_tun_mtu(1480), 1400);
+        assert_eq!(calculate_recommended_tun_mtu(1420), 1340);
+        assert_eq!(calculate_recommended_tun_mtu(1280), 1280);
+        assert_eq!(calculate_recommended_tun_mtu(9000), 1420);
     }
 }

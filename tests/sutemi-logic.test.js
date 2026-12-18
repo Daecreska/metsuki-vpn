@@ -136,3 +136,27 @@ test('AI report cache restores service chips on reconnect and prunes deleted pro
   assert.equal(changed, true);
   assert.deepEqual(next, {});
 });
+
+test('clampTunMtu enforces safe 1280..1500 range with 1400 default', () => {
+  assert.equal(logic.clampTunMtu(null), 1400);
+  assert.equal(logic.clampTunMtu(9000), 1500);
+  assert.equal(logic.clampTunMtu(900), 1280);
+  assert.equal(logic.clampTunMtu(1380.4), 1380);
+});
+
+test('resolveKillSwitchDisplay surfaces emergency lock when disconnected', () => {
+  const locked = logic.resolveKillSwitchDisplay(
+    { wfpKillswitchActive: true, wfpEmergencyLock: true },
+    false
+  );
+  assert.equal(locked.emergencyLock, true);
+  assert.equal(locked.footerTag, ' · WFP LOCKED');
+  assert.match(locked.headline, /Kill Switch Lock/i);
+
+  const active = logic.resolveKillSwitchDisplay(
+    { wfpKillswitchActive: true, wfpEmergencyLock: true },
+    true
+  );
+  assert.equal(active.emergencyLock, false);
+  assert.equal(active.footerTag, ' · WFP');
+});

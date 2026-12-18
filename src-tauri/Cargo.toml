@@ -6,10 +6,19 @@ authors = ["Sutemi"]
 license = "MIT"
 edition = "2021"
 rust-version = "1.77"
+default-run = "sutemi"
 
 [lib]
 name = "sutemi_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "sutemi"
+path = "src/main.rs"
+
+[[bin]]
+name = "SutemiHelperService"
+path = "src/bin/sutemi_helper_service.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -35,6 +44,7 @@ getrandom = "0.2"
 winreg = "0.52"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_Networking_WinInet",
   "Win32_Networking_WinSock",
   "Win32_NetworkManagement_IpHelper",
@@ -45,6 +55,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_JobObjects",
   "Win32_System_Pipes",
+  "Win32_System_Rpc",
   "Win32_System_Services",
   "Win32_System_Threading",
   "Win32_System_Console",

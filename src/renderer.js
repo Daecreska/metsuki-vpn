@@ -12,6 +12,7 @@ const {
   upsertCachedAiReport,
   getCachedAiReport,
   pruneCachedAiReports,
+  resolveKillSwitchDisplay,
 } = window.SutemiLogic;
 
 const ROW_HEIGHT = 58;
@@ -502,6 +503,8 @@ function renderMain() {
   btn.setAttribute('aria-label', isConnected ? 'Disconnect' : (isConnecting ? 'Connecting' : 'Connect'));
   btn.disabled = busy || scanState.active || engine.phase !== 'ready';
 
+  const ksDisplay = resolveKillSwitchDisplay(engine, isConnected);
+
   if (isConnected) {
     el('headline').textContent = 'You are protected';
     const failInfo = status.failoverCount > 0 ? ` · ${status.failoverCount} auto-healed` : '';
@@ -511,6 +514,10 @@ function renderMain() {
     el('headline').textContent = 'Connecting...';
     el('subheadline').textContent = 'Starting encrypted tunnel & arming Proxy Guard';
     el('connectCaption').textContent = 'CONNECTING';
+  } else if (ksDisplay.emergencyLock) {
+    el('headline').textContent = ksDisplay.headline;
+    el('subheadline').textContent = ksDisplay.subheadline;
+    el('connectCaption').textContent = 'CONNECT';
   } else {
     el('headline').textContent = 'Not connected';
     el('subheadline').textContent = 'Select a server and start a secure connection';
@@ -736,8 +743,7 @@ function renderMain() {
   const footerInfo = el('footerInfo');
   if (footerInfo) {
     const coreUpper = String(coreLabel).toUpperCase();
-    const wfpTag = engine && engine.wfpKillswitchActive ? ' · WFP' : '';
-    footerInfo.textContent = `${coreUpper} CORE · PROXY GUARD${wfpTag}`;
+    footerInfo.textContent = `${coreUpper} CORE · PROXY GUARD${ksDisplay.footerTag}`;
   }
 }
 

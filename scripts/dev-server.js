@@ -10,10 +10,51 @@ const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
+const crypto = require('node:crypto');
 const dns = require('node:dns').promises;
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = (process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT)
+  ? Number(process.env.DEFAULT_APP_PORT || 3000)
+  : Number(process.env.PORT || process.env.DEFAULT_APP_PORT || 3000);
 const SRC_DIR = path.resolve(__dirname, '..', 'src');
+
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+const IS_MANAGED_CONTAINER = Boolean(
+  process.env.K_SERVICE ||
+  process.env.CLOUD_RUN_TIMEOUT_SECONDS ||
+  process.env.GOOGLE_RUNTIME ||
+  process.env.DEFAULT_APP_PORT
+);
+const REQUESTED_HOST = String(process.env.HOST || '').trim();
+const BIND_HOST = REQUESTED_HOST || (IS_MANAGED_CONTAINER ? '0.0.0.0' : '127.0.0.1');
+const ALLOW_LAN = process.env.SUTEMI_ALLOW_LAN === '1' || process.env.SUTEMI_ALLOW_LAN === 'true';
+const NON_LOOPBACK_BIND = !isLoopbackHost(BIND_HOST);
+const REQUIRE_LAN_AUTH = NON_LOOPBACK_BIND && !IS_MANAGED_CONTAINER;
+
+if (REQUIRE_LAN_AUTH && !ALLOW_LAN) {
+  console.error(
+    `[Sutemi] Refusing to bind preview server to non-loopback host "${BIND_HOST}" without SUTEMI_ALLOW_LAN=1. Set HOST=127.0.0.1 or opt in explicitly with SUTEMI_ALLOW_LAN=1.`
+  );
+  process.exit(1);
+}
+
+const LAN_AUTH_TOKEN = REQUIRE_LAN_AUTH
+  ? (String(process.env.SUTEMI_PREVIEW_TOKEN || '').trim() || crypto.randomBytes(24).toString('hex'))
+  : '';
+
+function isAuthorizedApiRequest(req, parsedUrl) {
+  if (!REQUIRE_LAN_AUTH) return true;
+  const authHeader = String(req.headers.authorization || '');
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const queryToken = parsedUrl.searchParams.get('token') || '';
+  const candidate = bearer || (parsedUrl.pathname === '/api/events' ? queryToken : '');
+  if (!candidate || candidate.length !== LAN_AUTH_TOKEN.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(LAN_AUTH_TOKEN));
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -315,6 +356,7 @@ function buildSnapshot(importSummary = null) {
       helperServiceInstalled: false,
       helperServiceRunning: false,
       wfpKillswitchActive: state.connected && Boolean(state.preferences.leakGuard.killSwitchStrict),
+      wfpEmergencyLock: false,
       xrayVersion: 'Xray 25.1.30',
     },
     status: {
@@ -1239,7 +1281,7 @@ async function runRealNetworkDoctorPreview() {
     recommendedMode: 'proxy',
     recommendedCore: 'sing-box',
     recommendedDpiFragment: !tlsOk,
-    recommendedTunMtu: 1500,
+    recommendedTunMtu: 1400,
     recommendedActions: [
       'Route all traffic through the active encrypted tunnel with LAN bypass',
       'Enforce Leak Guard (DoH inside tunnel + IPv6 leak block + Ad/Tracker filter)',
@@ -1274,8 +1316,8 @@ async function runRealNetworkDoctorPreview() {
         id: 'mtu',
         title: 'Path MTU Discovery (ICMP DF)',
         status: 'ok',
-        summary: 'Path MTU 1500 bytes (TUN MTU 9000 / gVisor optimal)',
-        detail: 'No PPPoE/LTE fragmentation detected on uplink interface.',
+        summary: 'Path MTU 1500 bytes (TUN MTU 1400 safe default)',
+        detail: 'Leaves 80-byte encapsulation headroom over standard 1500B Ethernet uplink.',
         latencyMs: null,
       },
       {
@@ -1867,8 +1909,8 @@ async function handleApi(req, res, urlPath) {
       if (typeof body.dpiFragment === 'boolean') {
         state.preferences.leakGuard.dpiBypassFragment = body.dpiFragment;
       }
-      if (typeof body.tunMtu === 'number' && body.tunMtu >= 1280) {
-        state.preferences.tunMtu = Math.min(9000, Math.round(body.tunMtu));
+      if (typeof body.tunMtu === 'number' && Number.isFinite(body.tunMtu) && body.tunMtu >= 1280) {
+        state.preferences.tunMtu = Math.min(1500, Math.round(body.tunMtu));
       }
       pushLog('Applied Network Doctor recommended settings & Path MTU tuning');
       return sendJson(res, 200, emitState());
@@ -1939,8 +1981,8 @@ async function handleApi(req, res, urlPath) {
       if (typeof body.killSwitchStrict === 'boolean') {
         state.preferences.leakGuard.killSwitchStrict = body.killSwitchStrict;
       }
-      if (typeof body.tunMtu === 'number') {
-        state.preferences.tunMtu = Math.max(1280, Math.min(9000, Math.round(body.tunMtu)));
+      if (typeof body.tunMtu === 'number' && Number.isFinite(body.tunMtu)) {
+        state.preferences.tunMtu = Math.max(1280, Math.min(1500, Math.round(body.tunMtu)));
       }
       if (typeof body.failoverMode === 'string') {
         state.preferences.failoverMode = body.failoverMode === 'aggressive' ? 'aggressive' : 'graceful';
@@ -1998,12 +2040,23 @@ function serveStatic(res, urlPath) {
 const server = http.createServer((req, res) => {
   const u = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
   if (u.pathname.startsWith('/api/')) {
+    if (!isAuthorizedApiRequest(req, u)) {
+      return sendJson(res, 401, {
+        error: 'Unauthorized: LAN preview mode requires Bearer token',
+      });
+    }
     handleApi(req, res, u.pathname);
     return;
   }
   serveStatic(res, u.pathname);
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Sutemi v2 preview server running on http://127.0.0.1:${PORT}`);
+server.listen(PORT, BIND_HOST, () => {
+  if (REQUIRE_LAN_AUTH) {
+    console.warn(
+      `[SECURITY WARNING] Sutemi preview server bound to non-loopback ${BIND_HOST}:${PORT}. API bearer token required: ${LAN_AUTH_TOKEN}`
+    );
+  } else {
+    console.log(`Sutemi v2 preview server running on http://${BIND_HOST}:${PORT}`);
+  }
 });

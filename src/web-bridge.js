@@ -123,7 +123,11 @@
     return;
   }
 
-  const evtSource = new EventSource('/api/events');
+  const previewToken = typeof window !== 'undefined'
+    ? (new URLSearchParams(window.location.search).get('token') || '').trim()
+    : '';
+  const eventsUrl = previewToken ? `/api/events?token=${encodeURIComponent(previewToken)}` : '/api/events';
+  const evtSource = new EventSource(eventsUrl);
   evtSource.addEventListener('state-changed', event => {
     try {
       const parsed = JSON.parse(event.data);
@@ -140,9 +144,12 @@
   });
 
   async function api(url, options = {}) {
+    const headers = {};
+    if (options.body) headers['Content-Type'] = 'application/json';
+    if (previewToken) headers.Authorization = `Bearer ${previewToken}`;
     const res = await fetch(url, {
       method: options.method || 'GET',
-      headers: options.body ? { 'Content-Type': 'application/json' } : undefined,
+      headers: Object.keys(headers).length ? headers : undefined,
       body: options.body ? JSON.stringify(options.body) : undefined,
     });
     const rawText = await res.text();

@@ -217,6 +217,31 @@
     return { next, changed };
   }
 
+  function clampTunMtu(rawMtu, fallback = 1400) {
+    const n = Number(rawMtu);
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    return Math.max(1280, Math.min(1500, Math.round(n)));
+  }
+
+  function resolveKillSwitchDisplay(engine, isConnected) {
+    const wfpActive = Boolean(engine && engine.wfpKillswitchActive);
+    const emergencyLock = Boolean(engine && engine.wfpEmergencyLock);
+    if (emergencyLock && !isConnected) {
+      return {
+        emergencyLock: true,
+        footerTag: ' · WFP LOCKED',
+        headline: 'Kill Switch Lock Active',
+        subheadline: 'Internet blocked after tunnel failure · Reconnect or disable Kill Switch to restore access',
+      };
+    }
+    return {
+      emergencyLock: false,
+      footerTag: wfpActive ? ' · WFP' : '',
+      headline: null,
+      subheadline: null,
+    };
+  }
+
   return {
     MAX_PING_MS,
     COUNTRY_RULES,
@@ -232,5 +257,7 @@
     upsertCachedAiReport,
     getCachedAiReport,
     pruneCachedAiReports,
+    clampTunMtu,
+    resolveKillSwitchDisplay,
   };
 });
