@@ -1993,6 +1993,12 @@ body.app-hidden .profile-row.scan-active {
   color: #fce2a6;
 }
 
+.node-tag.insecure {
+  border-color: rgba(255, 168, 92, 0.5);
+  background: rgba(255, 168, 92, 0.14);
+  color: #ffd1a6;
+}
+
 /* Network Doctor Modal */
 .doctor-summary-card {
   display: flex;

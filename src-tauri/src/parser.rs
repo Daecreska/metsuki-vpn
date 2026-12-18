@@ -1481,16 +1481,34 @@ fn parse_singbox_json_outbounds(text: &str) -> Vec<ParsedNode> {
                 continue;
             }
         }
+        let mut is_reality = false;
         if let Some(reality) = obj.get("tls").and_then(|t| t.get("reality")).and_then(|r| r.as_object()) {
             if reality.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false) {
                 let pbk = reality.get("public_key").and_then(|s| s.as_str()).unwrap_or("").trim();
                 if pbk.is_empty() {
                     continue;
                 }
+                is_reality = true;
             }
         }
+        let proto = if kind == "vless" && is_reality {
+            "VLESS-REALITY"
+        } else {
+            proto
+        };
         let mut requires_xray = false;
         let mut cleaned = obj.clone();
+        if kind == "shadowsocks" {
+            if let Some(plugin) = obj.get("plugin").and_then(|v| v.as_str()) {
+                let trimmed = plugin.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                    continue;
+                }
+            }
+            cleaned.remove("plugin");
+            cleaned.remove("plugin_opts");
+        }
+        let mut transport_type = String::new();
         if let Some(tr) = cleaned.get_mut("transport").and_then(|v| v.as_object_mut()) {
             if let Some(tr_type) = tr.get("type").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase()) {
                 if !matches!(
@@ -1501,6 +1519,9 @@ fn parse_singbox_json_outbounds(text: &str) -> Vec<ParsedNode> {
                 }
                 if tr_type == "splithttp" {
                     tr.insert("type".into(), json!("xhttp"));
+                    transport_type = "xhttp".to_string();
+                } else {
+                    transport_type = tr_type.clone();
                 }
                 if tr_type == "xhttp" || tr_type == "splithttp" {
                     requires_xray = true;
@@ -1530,6 +1551,30 @@ fn parse_singbox_json_outbounds(text: &str) -> Vec<ParsedNode> {
             .and_then(|t| t.get("insecure"))
             .and_then(|b| b.as_bool())
             .unwrap_or(false);
+        let auth_key = match kind {
+            "vless" | "vmess" | "tuic" => obj
+                .get("uuid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            "shadowsocks" => format!(
+                "{}:{}",
+                obj.get("method").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("password").and_then(|v| v.as_str()).unwrap_or("")
+            ),
+            "trojan" | "hysteria2" => obj
+                .get("password")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            "wireguard" => format!(
+                "{}:{}",
+                obj.get("private_key").and_then(|v| v.as_str()).unwrap_or(""),
+                obj.get("peer_public_key").and_then(|v| v.as_str()).unwrap_or("")
+            ),
+            _ => String::new(),
+        };
+        let reality_flag = if is_reality { "reality" } else { "" };
         cleaned.remove("tag");
         nodes.push(ParsedNode {
             name,
@@ -1538,9 +1583,9 @@ fn parse_singbox_json_outbounds(text: &str) -> Vec<ParsedNode> {
             port,
             raw_uri: String::new(),
             singbox_outbound: Value::Object(cleaned),
-            sni,
+            sni: sni.clone(),
             insecure,
-            dedup_key: format!("{kind}|{server}|{port}|{}", tag.unwrap_or("")),
+            dedup_key: format!("{kind}|{server}|{port}|{auth_key}|{transport_type}|{sni}|{reality_flag}"),
             country,
             up_mbps,
             down_mbps,
@@ -1687,6 +1732,7 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
                         }
                     }
                 }
+                let mut is_reality = false;
                 if get_bool("tls") {
                     let mut tls = Map::new();
                     tls.insert("enabled".into(), json!(true));
@@ -1700,6 +1746,7 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
                         if pbk.is_empty() {
                             continue;
                         }
+                        is_reality = true;
                         tls.insert("reality".into(), json!({ "enabled": true, "public_key": pbk, "short_id": crate::config_builder::sanitize_reality_short_id(sid) }));
                         tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": crate::config_builder::normalize_utls_fingerprint(&get_str("client-fingerprint").unwrap_or_else(|| "chrome".into())) }));
                     }
@@ -1708,7 +1755,8 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
                 if let Some(tr) = transport {
                     o.insert("transport".into(), tr);
                 }
-                ("VLESS", Value::Object(o), uuid)
+                let label = if is_reality { "VLESS-REALITY" } else { "VLESS" };
+                (label, Value::Object(o), uuid)
             }
             "trojan" => {
                 let Some(password) = get_str("password") else { continue };
@@ -1727,6 +1775,12 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
                 ("TROJAN", Value::Object(o), password)
             }
             "ss" => {
+                if let Some(plugin) = get_str("plugin") {
+                    let trimmed = plugin.trim();
+                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                        continue;
+                    }
+                }
                 let Some(method) = get_str("cipher") else { continue };
                 let Some(password) = get_str("password") else { continue };
                 if !supported_ss_method(&method) {
@@ -1756,6 +1810,52 @@ fn parse_clash_yaml(text: &str) -> Vec<ParsedNode> {
                     o.insert("down_mbps".into(), json!(down));
                 }
                 ("HY2", Value::Object(o), password)
+            }
+            "tuic" => {
+                let Some(uuid) = get_str("uuid") else { continue };
+                if !is_valid_uuid(&uuid) {
+                    continue;
+                }
+                let password = get_str("password").unwrap_or_default();
+                let cc = get_str("congestion-controller")
+                    .or_else(|| get_str("congestion_control"))
+                    .unwrap_or_else(|| "bbr".into());
+                let udp_mode = get_str("udp-relay-mode")
+                    .or_else(|| get_str("udp_relay_mode"))
+                    .unwrap_or_else(|| "native".into());
+                let mut tls = Map::new();
+                tls.insert("enabled".into(), json!(true));
+                tls.insert("server_name".into(), json!(sni));
+                if insecure {
+                    tls.insert("insecure".into(), json!(true));
+                }
+                let alpns: Vec<String> = match map.get(serde_yaml::Value::String("alpn".into())) {
+                    Some(serde_yaml::Value::Sequence(seq)) => seq
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                    Some(serde_yaml::Value::String(s)) => s
+                        .split(',')
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect(),
+                    _ => vec!["h3".to_string()],
+                };
+                if !alpns.is_empty() {
+                    tls.insert("alpn".into(), json!(alpns));
+                }
+                let o = json!({
+                    "type": "tuic",
+                    "server": server,
+                    "server_port": port,
+                    "uuid": uuid,
+                    "password": password,
+                    "congestion_control": cc,
+                    "udp_relay_mode": udp_mode,
+                    "tls": Value::Object(tls)
+                });
+                ("TUIC", o, uuid)
             }
             "vmess" => {
                 let Some(uuid) = get_str("uuid") else { continue };

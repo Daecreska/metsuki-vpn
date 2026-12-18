@@ -317,11 +317,22 @@ pub fn detect_profile_cdn_provider_static(profile: &ServerProfile) -> CdnProvide
     CdnProvider::Unknown
 }
 
+pub fn is_port_compatible_with_cdn(provider: CdnProvider, port: u16) -> bool {
+    match provider {
+        CdnProvider::Fastly => matches!(port, 80 | 443),
+        CdnProvider::Cloudflare => matches!(
+            port,
+            80 | 8080 | 8880 | 2052 | 2082 | 2086 | 2095 | 443 | 2053 | 2083 | 2087 | 2096 | 8443
+        ),
+        CdnProvider::Unknown => false,
+    }
+}
+
 pub async fn resolve_profile_cdn_providers(
     profiles: &[ServerProfile],
 ) -> HashMap<i64, CdnProvider> {
     let mut map = HashMap::new();
-    let mut dns_cache: HashMap<String, CdnProvider> = HashMap::new();
+    let mut pending_by_host: HashMap<String, (u16, Vec<i64>)> = HashMap::new();
 
     for p in profiles {
         if !is_cdn_capable_profile(p) {
@@ -351,25 +362,40 @@ pub async fn resolve_profile_cdn_providers(
         };
 
         let key = lookup_host_str.to_ascii_lowercase();
-        if let Some(&cached) = dns_cache.get(&key) {
-            map.insert(p.id, cached);
-            continue;
-        }
+        pending_by_host
+            .entry(key)
+            .or_insert_with(|| (p.port, Vec::new()))
+            .1
+            .push(p.id);
+    }
 
-        let resolved_provider = match tokio::time::timeout(
-            Duration::from_millis(1400),
-            tokio::net::lookup_host((lookup_host_str.as_str(), p.port)),
-        )
-        .await
-        {
-            Ok(Ok(addrs)) => addrs
-                .map(|sa| classify_ip_cdn_provider(sa.ip()))
-                .find(|&prov| prov != CdnProvider::Unknown)
-                .unwrap_or(CdnProvider::Unknown),
-            _ => CdnProvider::Unknown,
-        };
-        dns_cache.insert(key, resolved_provider);
-        map.insert(p.id, resolved_provider);
+    if !pending_by_host.is_empty() {
+        let sem = Arc::new(Semaphore::new(16));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (host, (port, ids)) in pending_by_host {
+            let permit_sem = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.ok();
+                let resolved_provider = match tokio::time::timeout(
+                    Duration::from_millis(1400),
+                    tokio::net::lookup_host((host.as_str(), port.max(443))),
+                )
+                .await
+                {
+                    Ok(Ok(addrs)) => addrs
+                        .map(|sa| classify_ip_cdn_provider(sa.ip()))
+                        .find(|&prov| prov != CdnProvider::Unknown)
+                        .unwrap_or(CdnProvider::Unknown),
+                    _ => CdnProvider::Unknown,
+                };
+                (ids, resolved_provider)
+            });
+        }
+        while let Some(Ok((ids, prov))) = join_set.join_next().await {
+            for id in ids {
+                map.insert(id, prov);
+            }
+        }
     }
 
     map
@@ -383,7 +409,7 @@ async fn probe_provider_anycast_ip(provider: CdnProvider, ip: Ipv4Addr) -> Optio
     let (host, url) = match provider {
         CdnProvider::Cloudflare => (
             "speed.cloudflare.com",
-            "https://speed.cloudflare.com/__down?bytes=65536",
+            "https://speed.cloudflare.com/__down?bytes=262144",
         ),
         CdnProvider::Fastly => (
             "fastly.jsdelivr.net",
@@ -394,14 +420,14 @@ async fn probe_provider_anycast_ip(provider: CdnProvider, ip: Ipv4Addr) -> Optio
 
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_millis(2000))
+        .timeout(Duration::from_millis(5000))
         .connect_timeout(Duration::from_millis(900))
         .resolve(host, SocketAddr::new(IpAddr::V4(ip), 443))
         .build()
         .ok()?;
 
     let req_started = Instant::now();
-    let resp = client
+    let mut resp = client
         .get(url)
         .header("User-Agent", "Sutemi-CDN-Probe/2.0")
         .send()
@@ -412,12 +438,20 @@ async fn probe_provider_anycast_ip(provider: CdnProvider, ip: Ipv4Addr) -> Optio
     }
     let ttfb_ms = req_started.elapsed().as_millis().max(1) as u64;
     let transfer_started = Instant::now();
-    let body = resp.bytes().await.ok()?;
-    if body.len() < 4096 {
+    let deadline = transfer_started + Duration::from_millis(4500);
+    let mut total_bytes: usize = 0;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => total_bytes += chunk.len(),
+            _ => break,
+        }
+    }
+    if total_bytes < 4096 {
         return None;
     }
     let transfer_secs = transfer_started.elapsed().as_secs_f64().max(0.015);
-    let mbps = (body.len() as f64 * 8.0) / (transfer_secs * 1_000_000.0);
+    let mbps = (total_bytes as f64 * 8.0) / (transfer_secs * 1_000_000.0);
 
     Some(CdnIpBenchmark {
         ip: ip.to_string(),
@@ -496,6 +530,10 @@ pub fn apply_optimized_cdn_ips_with_providers(
             .copied()
             .filter(|&prov| prov != CdnProvider::Unknown)
             .unwrap_or_else(|| detect_profile_cdn_provider_static(p));
+
+        if !is_port_compatible_with_cdn(provider, p.port) {
+            continue;
+        }
 
         let chosen = match provider {
             CdnProvider::Cloudflare => {
@@ -640,6 +678,22 @@ mod tests {
             classify_ip_cdn_provider("192.0.2.10".parse().unwrap()),
             CdnProvider::Unknown
         );
+    }
+
+    #[test]
+    fn enforces_cdn_port_compatibility_before_rewriting_address() {
+        assert!(is_port_compatible_with_cdn(CdnProvider::Cloudflare, 443));
+        assert!(is_port_compatible_with_cdn(CdnProvider::Cloudflare, 8443));
+        assert!(is_port_compatible_with_cdn(CdnProvider::Cloudflare, 2083));
+        assert!(is_port_compatible_with_cdn(CdnProvider::Cloudflare, 8080));
+        assert!(!is_port_compatible_with_cdn(CdnProvider::Cloudflare, 9443));
+        assert!(!is_port_compatible_with_cdn(CdnProvider::Cloudflare, 12345));
+
+        assert!(is_port_compatible_with_cdn(CdnProvider::Fastly, 80));
+        assert!(is_port_compatible_with_cdn(CdnProvider::Fastly, 443));
+        assert!(!is_port_compatible_with_cdn(CdnProvider::Fastly, 8443));
+        assert!(!is_port_compatible_with_cdn(CdnProvider::Fastly, 2053));
+        assert!(!is_port_compatible_with_cdn(CdnProvider::Unknown, 443));
     }
 }
 

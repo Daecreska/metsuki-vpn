@@ -46,14 +46,13 @@ pub async fn warm_clash_delay(
     if cancel.is_cancelled() {
         return None;
     }
-    let started = Instant::now();
     let first = tokio::select! {
         _ = cancel.cancelled() => return None,
         r = clash_test_delay(client, clash_port, secret, tag, DELAY_TEST_URL, timeout_ms) => r,
     };
     let probe_url = match first {
         Ok(ms) if ms > 0 => DELAY_TEST_URL,
-        Err(ref err) if !cancel.is_cancelled() && started.elapsed().as_millis() < 2200 && err != "Timeout" => {
+        Err(_) if !cancel.is_cancelled() => {
             let fb = tokio::select! {
                 _ = cancel.cancelled() => return None,
                 r = clash_test_delay(client, clash_port, secret, tag, FALLBACK_DELAY_TEST_URL, timeout_ms) => r,
@@ -274,7 +273,7 @@ where
             return Err(format!("Probe engine failed to start: {e}"));
         }
 
-        let sem = Arc::new(Semaphore::new(8));
+        let sem = Arc::new(Semaphore::new(24));
         let mut handles = Vec::with_capacity(valid_chunk.len());
         let active_batch: Vec<i64> = valid_chunk.iter().map(|p| p.id).collect();
 
@@ -494,7 +493,7 @@ where
             return Err(format!("Import verification probe failed to start: {e}"));
         }
 
-        let sem = Arc::new(Semaphore::new(8));
+        let sem = Arc::new(Semaphore::new(24));
         let mut handles = Vec::with_capacity(valid_chunk.len());
 
         for p in &valid_chunk {
@@ -612,22 +611,11 @@ pub fn compute_composite_score(
     (raw * 100.0).round() / 100.0
 }
 
-async fn quick_256k_throughput_bps(proxy_url: &str) -> u64 {
-    let Ok(proxy) = Proxy::all(proxy_url) else {
-        return 0;
-    };
-    let Ok(client) = Client::builder()
-        .proxy(proxy)
-        .timeout(Duration::from_millis(1600))
-        .connect_timeout(Duration::from_millis(900))
-        .build()
-    else {
-        return 0;
-    };
-    let started = Instant::now();
-    let Ok(resp) = client
+async fn quick_256k_throughput_bps(client: &Client) -> u64 {
+    let Ok(mut resp) = client
         .get("https://speed.cloudflare.com/__down?bytes=262144")
         .header("User-Agent", "Sutemi-Race/2.0")
+        .timeout(Duration::from_millis(4500))
         .send()
         .await
     else {
@@ -636,11 +624,21 @@ async fn quick_256k_throughput_bps(proxy_url: &str) -> u64 {
     if !resp.status().is_success() {
         return 0;
     }
-    let Ok(bytes) = resp.bytes().await else {
+    let transfer_started = Instant::now();
+    let deadline = transfer_started + Duration::from_millis(4500);
+    let mut total_bytes: usize = 0;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => total_bytes += chunk.len(),
+            _ => break,
+        }
+    }
+    if total_bytes < 4096 {
         return 0;
-    };
-    let secs = started.elapsed().as_secs_f64().max(0.015);
-    ((bytes.len() as f64 * 8.0) / secs) as u64
+    }
+    let secs = transfer_started.elapsed().as_secs_f64().max(0.015);
+    ((total_bytes as f64 * 8.0) / secs) as u64
 }
 
 /// True parallel Connection Racing via `tokio::task::JoinSet`:
@@ -797,6 +795,14 @@ pub async fn race_top_candidates(
     }
 
     let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+    let race_http_client = Proxy::all(&proxy_url).ok().and_then(|proxy| {
+        Client::builder()
+            .proxy(proxy)
+            .timeout(Duration::from_millis(4500))
+            .connect_timeout(Duration::from_millis(900))
+            .build()
+            .ok()
+    });
     let mut best: Option<(i64, RaceMetrics)> = None;
 
     for &(pid, initial_ms) in stage1.iter().take(3) {
@@ -824,7 +830,10 @@ pub async fn race_top_candidates(
             .await
             .is_ok()
         {
-            let d = quick_256k_throughput_bps(&proxy_url).await;
+            let d = match race_http_client.as_ref() {
+                Some(c) => quick_256k_throughput_bps(c).await,
+                None => 0,
+            };
             let u = measure_tunnel_upload_bps(&proxy_url, 262_144).await;
             (d, u)
         } else {

@@ -1,12 +1,42 @@
 use std::net::{IpAddr, SocketAddr};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointPortRange {
+    pub ip: IpAddr,
+    pub port_start: u16,
+    pub port_end: u16,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct KillSwitchConfig {
     pub allow_lan: bool,
     pub singbox_path: Option<String>,
     pub xray_path: Option<String>,
     pub server_endpoints: Vec<SocketAddr>,
+    pub port_ranges: Vec<EndpointPortRange>,
+    pub dns_servers: Vec<IpAddr>,
     pub expect_tun_interface: bool,
+}
+
+pub fn parse_port_range_spec(spec: &str) -> Option<(u16, u16)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sep = if trimmed.contains('-') {
+        '-'
+    } else if trimmed.contains(':') {
+        ':'
+    } else {
+        return trimmed.parse::<u16>().ok().filter(|&p| p > 0).map(|p| (p, p));
+    };
+    let (a, b) = trimmed.split_once(sep)?;
+    let start = a.trim().parse::<u16>().ok()?;
+    let end = b.trim().parse::<u16>().ok()?;
+    if start == 0 || end == 0 || start > end {
+        return None;
+    }
+    Some((start, end))
 }
 
 pub fn parse_socket_addrs(raw: &[String]) -> Result<Vec<SocketAddr>, String> {
@@ -47,9 +77,10 @@ mod win_wfp {
         FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
         FwpmTransactionBegin0, FwpmTransactionCommit0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
         FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-        FWP_MATCH_EQUAL, FWP_UINT16, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
-        FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0,
-        FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL,
+        FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT64,
+        FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+        FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
+        FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL,
         FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
         FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
@@ -358,6 +389,243 @@ mod win_wfp {
         res
     }
 
+    unsafe fn permit_app_port_ranges(
+        engine: HANDLE,
+        sublayer_key: GUID,
+        label: &str,
+        exe_path: &str,
+        ranges: &[EndpointPortRange],
+    ) -> Result<(), String> {
+        if ranges.is_empty() || !Path::new(exe_path).is_file() {
+            return Ok(());
+        }
+        let path_w = to_wide_null(exe_path);
+        let mut app_id: *mut FWP_BYTE_BLOB = null_mut();
+        let rc = FwpmGetAppIdFromFileName0(path_w.as_ptr(), &mut app_id);
+        if rc != 0 || app_id.is_null() {
+            return Err(format!(
+                "FwpmGetAppIdFromFileName0('{exe_path}') failed with 0x{rc:08X}"
+            ));
+        }
+
+        let res = (|| -> Result<(), String> {
+            for (idx, r) in ranges.iter().enumerate() {
+                if r.port_start == 0 || r.port_end < r.port_start {
+                    continue;
+                }
+                let mut port_range = FWP_RANGE0 {
+                    valueLow: FWP_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_VALUE0_0 {
+                            uint16: r.port_start,
+                        },
+                    },
+                    valueHigh: FWP_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_VALUE0_0 { uint16: r.port_end },
+                    },
+                };
+                match r.ip {
+                    IpAddr::V4(v4) => {
+                        let mut addr_mask = FWP_V4_ADDR_AND_MASK {
+                            addr: ipv4_to_u32_host(v4),
+                            mask: 0xFFFF_FFFF,
+                        };
+                        let mut conds = [
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_ALE_APP_ID,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_BYTE_BLOB_TYPE,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
+                                },
+                            },
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_V4_ADDR_MASK,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                                        v4AddrMask: &mut addr_mask,
+                                    },
+                                },
+                            },
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                                matchType: FWP_MATCH_RANGE,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_RANGE_TYPE,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                                        rangeValue: &mut port_range,
+                                    },
+                                },
+                            },
+                        ];
+                        add_filter(
+                            engine,
+                            sublayer_key,
+                            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                            &format!("{label} range v4 #{idx}"),
+                            true,
+                            104,
+                            &mut conds,
+                        )?;
+                    }
+                    IpAddr::V6(v6) => {
+                        let mut addr_mask = FWP_V6_ADDR_AND_MASK {
+                            addr: v6.octets(),
+                            prefixLength: 128,
+                        };
+                        let mut conds = [
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_ALE_APP_ID,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_BYTE_BLOB_TYPE,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
+                                },
+                            },
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_V6_ADDR_MASK,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                                        v6AddrMask: &mut addr_mask,
+                                    },
+                                },
+                            },
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                                matchType: FWP_MATCH_RANGE,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_RANGE_TYPE,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                                        rangeValue: &mut port_range,
+                                    },
+                                },
+                            },
+                        ];
+                        add_filter(
+                            engine,
+                            sublayer_key,
+                            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                            &format!("{label} range v6 #{idx}"),
+                            true,
+                            104,
+                            &mut conds,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        let mut app_id_ptr = app_id as *mut c_void;
+        FwpmFreeMemory0(&mut app_id_ptr);
+        res
+    }
+
+    unsafe fn permit_bootstrap_dns_servers(
+        engine: HANDLE,
+        sublayer_key: GUID,
+        dns_servers: &[IpAddr],
+    ) -> Result<(), String> {
+        for (idx, ip) in dns_servers.iter().take(8).enumerate() {
+            for proto in [17u8, 6u8] {
+                match *ip {
+                    IpAddr::V4(v4) => {
+                        let mut addr_mask = FWP_V4_ADDR_AND_MASK {
+                            addr: ipv4_to_u32_host(v4),
+                            mask: 0xFFFF_FFFF,
+                        };
+                        let mut conds = [
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_UINT8,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 { uint8: proto },
+                                },
+                            },
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_UINT16,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 53 },
+                                },
+                            },
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_V4_ADDR_MASK,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                                        v4AddrMask: &mut addr_mask,
+                                    },
+                                },
+                            },
+                        ];
+                        add_filter(
+                            engine,
+                            sublayer_key,
+                            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                            &format!("Sutemi Bootstrap DNS v4 #{idx} p{proto}"),
+                            true,
+                            100,
+                            &mut conds,
+                        )?;
+                    }
+                    IpAddr::V6(v6) => {
+                        let mut addr_mask = FWP_V6_ADDR_AND_MASK {
+                            addr: v6.octets(),
+                            prefixLength: 128,
+                        };
+                        let mut conds = [
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_UINT8,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 { uint8: proto },
+                                },
+                            },
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_UINT16,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 53 },
+                                },
+                            },
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_V6_ADDR_MASK,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                                        v6AddrMask: &mut addr_mask,
+                                    },
+                                },
+                            },
+                        ];
+                        add_filter(
+                            engine,
+                            sublayer_key,
+                            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                            &format!("Sutemi Bootstrap DNS v6 #{idx} p{proto}"),
+                            true,
+                            100,
+                            &mut conds,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_tun_luid(expect_tun: bool) -> Result<Option<u64>, String> {
         let tun_w = to_wide_null("sutemi-tun0");
         let attempts = if expect_tun { 20 } else { 1 };
@@ -569,7 +837,7 @@ mod win_wfp {
                     )?;
                 }
 
-                // 4. Scoped endpoint allowlist for VPN core binaries (never unconstrained arbitrary Internet)
+                // 4. Scoped endpoint + port-range allowlist for VPN core binaries (never unconstrained arbitrary Internet)
                 if let Some(ref sb) = cfg.singbox_path {
                     permit_app_endpoints(
                         engine,
@@ -577,6 +845,13 @@ mod win_wfp {
                         "Sutemi sing-box endpoint",
                         sb,
                         &cfg.server_endpoints,
+                    )?;
+                    permit_app_port_ranges(
+                        engine,
+                        sublayer_key,
+                        "Sutemi sing-box",
+                        sb,
+                        &cfg.port_ranges,
                     )?;
                 }
                 if let Some(ref xr) = cfg.xray_path {
@@ -587,6 +862,18 @@ mod win_wfp {
                         xr,
                         &cfg.server_endpoints,
                     )?;
+                    permit_app_port_ranges(
+                        engine,
+                        sublayer_key,
+                        "Sutemi xray",
+                        xr,
+                        &cfg.port_ranges,
+                    )?;
+                }
+
+                // 4b. Optional bootstrap DNS server allowlist (port 53 UDP/TCP to configured resolvers only)
+                if !cfg.dns_servers.is_empty() {
+                    permit_bootstrap_dns_servers(engine, sublayer_key, &cfg.dns_servers)?;
                 }
 
                 // 5. Permit traffic routed exclusively over sutemi-tun0 interface
@@ -716,5 +1003,15 @@ mod tests {
     fn converts_ipv4_host_order_correctly() {
         let v4: std::net::Ipv4Addr = "192.168.1.10".parse().unwrap();
         assert_eq!(ipv4_to_u32_host(v4), 0xC0A8_010A);
+    }
+
+    #[test]
+    fn parses_hysteria_port_range_specs() {
+        assert_eq!(parse_port_range_spec("20000-40000"), Some((20000, 40000)));
+        assert_eq!(parse_port_range_spec("20000:40000"), Some((20000, 40000)));
+        assert_eq!(parse_port_range_spec("443"), Some((443, 443)));
+        assert_eq!(parse_port_range_spec("40000-20000"), None);
+        assert_eq!(parse_port_range_spec("0-443"), None);
+        assert_eq!(parse_port_range_spec(""), None);
     }
 }

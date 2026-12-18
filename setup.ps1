@@ -45,12 +45,20 @@ function Resolve-ReleaseAssetSha256($Release, $Asset, [hashtable]$Headers) {
     if (-not $sidecar) {
         return $null
     }
-    $text = (Invoke-WebRequest -Uri $sidecar.browser_download_url -Headers $Headers).Content
+    $rawContent = (Invoke-WebRequest -Uri $sidecar.browser_download_url -Headers $Headers).Content
+    $text = if ($rawContent -is [byte[]]) {
+        [System.Text.Encoding]::UTF8.GetString($rawContent)
+    } else {
+        [string]$rawContent
+    }
     foreach ($line in ($text -split "`r?`n")) {
         if ($line -match "([0-9a-fA-F]{64}).*$escaped") {
             return $Matches[1].ToUpperInvariant()
         }
         if ($line -match "(?i)SHA2-?256\(\s*$escaped\s*\)\s*=\s*([0-9a-fA-F]{64})") {
+            return $Matches[1].ToUpperInvariant()
+        }
+        if ($sidecar.name -eq "$($Asset.name).dgst" -and $line -match '(?i)^\s*SHA2?-?256\s*=\s*([0-9a-fA-F]{64})\b') {
             return $Matches[1].ToUpperInvariant()
         }
         if ($sidecar.name -eq "$($Asset.name).sha256" -and $line -match '^\s*([0-9a-fA-F]{64})\b') {

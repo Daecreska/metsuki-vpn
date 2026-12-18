@@ -602,7 +602,9 @@ function renderMain() {
 
   // Settings modal sync
   el('proxyEndpointText').textContent = systemProxyActive ? proxyEndpoint : `${proxyEndpoint || '127.0.0.1:0'} (idle)`;
-  el('winProxyStateText').textContent = systemProxyActive ? 'ON · GUARDED' : 'OFF · CLEAN';
+  el('winProxyStateText').textContent = (status && status.tunActive)
+    ? 'TUN ACTIVE'
+    : (systemProxyActive ? 'ON · GUARDED' : 'OFF · CLEAN');
   el('engineVersionText').textContent = (engine && engine.coreVersion) || (status && status.version) || coreLabel;
 
   const sbBtn = el('coreSingboxBtn');
@@ -612,11 +614,14 @@ function renderMain() {
     sbBtn.disabled = busy || scanState.active || !(engine && engine.singboxAvailable);
   }
   if (xrBtn) {
+    const xrAvailable = Boolean(engine && engine.xrayAvailable);
     xrBtn.classList.toggle('active', coreLabel === 'xray');
-    xrBtn.disabled = busy || scanState.active || !(engine && engine.xrayAvailable);
-    xrBtn.title = (engine && engine.xrayAvailable)
-      ? 'Switch core to Xray-core'
-      : 'Run setup.ps1 -WithXray to install optional Xray-core';
+    xrBtn.disabled = busy || scanState.active || !xrAvailable;
+    xrBtn.title = !xrAvailable
+      ? 'xray.exe not found in runtime/core/. Run setup.ps1 -WithXray or install the latest Sutemi release.'
+      : (busy || scanState.active)
+        ? 'Wait for the current operation to finish before switching cores'
+        : 'Switch default core to Xray-core (Hysteria2/TUIC/WireGuard stay on sing-box)';
   }
 
   const leak = (preferences && preferences.leakGuard) || {};
@@ -986,6 +991,12 @@ function populateTitleBadges(titleWrap, p) {
     const tag = document.createElement('span');
     tag.className = 'node-tag ai-warn';
     tag.textContent = p.aiTrustScore ? `AI ${p.aiTrustScore}/4` : 'AI-WARN';
+    titleWrap.appendChild(tag);
+  }
+  if (p.insecure) {
+    const tag = document.createElement('span');
+    tag.className = 'node-tag insecure';
+    tag.textContent = 'INSECURE';
     titleWrap.appendChild(tag);
   }
 }
@@ -1831,8 +1842,19 @@ el('coreSingboxBtn').addEventListener('click', () => {
 });
 el('coreXrayBtn').addEventListener('click', () => {
   runAction(async () => {
+    const st = appState && appState.status;
+    const activeId = st && st.state === 'running' ? Number(st.runningId) : null;
+    const activeProfile = (activeId && appState && Array.isArray(appState.profiles))
+      ? appState.profiles.find(p => Number(p.id) === activeId)
+      : null;
+    const proto = activeProfile ? String(activeProfile.type || activeProfile.protocol || '').toUpperCase() : '';
+    const unsupportedByXray = ['HY2', 'HYSTERIA2', 'TUIC', 'WIREGUARD', 'WG'].includes(proto);
     applyStateSnapshot(await window.sutemiUI.setCore('xray'));
-    showToast('Active core switched to xray-core');
+    if (unsupportedByXray) {
+      showToast(`Xray-core set as default — active ${proto} node stays on sing-box (not supported by Xray)`);
+    } else {
+      showToast('Active core switched to xray-core');
+    }
   });
 });
 
@@ -2005,7 +2027,7 @@ el('checkAiBtn').addEventListener('click', async () => {
           }
           if (report.exitIp) target.ipOut = report.exitIp;
           if (report.asn) target.asn = report.asn;
-          if (report.aiStatus) target.aiStatus = report.aiStatus;
+          if (report.aiStatus && report.aiStatus !== 'unknown') target.aiStatus = report.aiStatus;
           if (typeof report.trustScore === 'number') target.aiTrustScore = report.trustScore;
           if (typeof report.quarantined === 'boolean') target.quarantined = report.quarantined;
           target.aiCheckedAt = report.checkedAt || Date.now();
@@ -2120,7 +2142,7 @@ el('pingBtn').addEventListener('click', () => {
   const ids = selectedIds.size > 0
     ? Array.from(selectedIds)
     : virtualState.items.map(p => p.id);
-  startLatencyScan(ids, '', true, false);
+  startLatencyScan(ids, '', false, false);
 });
 
 el('speedTestBtn').addEventListener('click', () => {

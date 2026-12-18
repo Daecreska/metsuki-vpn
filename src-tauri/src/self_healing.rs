@@ -76,20 +76,18 @@ async fn probe_singbox_multi_endpoint(
     }
 }
 
-async fn probe_xray_single_endpoint(
-    mixed_port: u16,
-    url: &str,
-    timeout_ms: u64,
-) -> Result<i64, String> {
+fn build_xray_probe_client(mixed_port: u16, timeout_ms: u64) -> Result<Client, String> {
     let proxy = Proxy::all(format!("http://127.0.0.1:{mixed_port}"))
         .map_err(|e| format!("Invalid proxy endpoint: {e}"))?;
-    let client = Client::builder()
+    Client::builder()
         .proxy(proxy)
         .timeout(Duration::from_millis(timeout_ms))
         .connect_timeout(Duration::from_millis(timeout_ms.min(1800)))
         .build()
-        .map_err(|e| format!("Probe client error: {e}"))?;
+        .map_err(|e| format!("Probe client error: {e}"))
+}
 
+async fn probe_xray_single_endpoint(client: &Client, url: &str) -> Result<i64, String> {
     let started = Instant::now();
     let resp = client
         .get(url)
@@ -109,18 +107,17 @@ async fn probe_xray_multi_endpoint(
     start_idx: usize,
     timeout_ms: u64,
 ) -> Result<i64, String> {
+    let client = build_xray_probe_client(mixed_port, timeout_ms)?;
     let primary_url = HEALTH_PROBE_URLS[start_idx % HEALTH_PROBE_URLS.len()];
-    match probe_xray_single_endpoint(mixed_port, primary_url, timeout_ms).await {
+    match probe_xray_single_endpoint(&client, primary_url).await {
         Ok(ms) => Ok(ms),
         first_err => {
             let backup_url = HEALTH_PROBE_URLS[(start_idx + 1) % HEALTH_PROBE_URLS.len()];
-            match probe_xray_single_endpoint(mixed_port, backup_url, timeout_ms).await {
+            match probe_xray_single_endpoint(&client, backup_url).await {
                 Ok(ms) => Ok(ms),
                 second_err => {
                     let third_url = HEALTH_PROBE_URLS[(start_idx + 2) % HEALTH_PROBE_URLS.len()];
-                    if let Ok(ms) =
-                        probe_xray_single_endpoint(mixed_port, third_url, timeout_ms).await
-                    {
+                    if let Ok(ms) = probe_xray_single_endpoint(&client, third_url).await {
                         return Ok(ms);
                     }
                     Err(format!(
@@ -247,27 +244,30 @@ async fn handle_unexpected_core_exit(app: &AppHandle, engine: &SharedEngine) {
     let wfp_was_locked = kill_switch_strict || engine.is_wfp_active_now().await;
 
     engine.cancel_active_ai_check().await;
-    if let Err(e) = disable_system_proxy(&engine.paths.proxy_backup_file) {
-        push_log(
-            &engine.logs,
-            format!("Proxy restore warning after core crash: {e}"),
-        );
-    }
 
     let crash_msg = format!("{kind_name} core exited unexpectedly: {detail}");
     push_log(&engine.logs, crash_msg.as_str());
 
-    // Bounded crash recovery when auto_failover is enabled, keeping WFP locked if engaged
+    // Bounded crash recovery when auto_failover is enabled, keeping System Proxy & WFP locked during recovery
     if auto_failover {
+        let recovery_token = engine.begin_recovery_token().await;
         let candidates = select_recovery_candidates(failed_id, &standby_ids, &profiles, 3);
         let backoffs_ms = [600u64, 1500, 3000];
         let _op = engine.connect_op_lock.lock().await;
 
         for (attempt_idx, cand_id) in candidates.into_iter().enumerate() {
-            tokio::time::sleep(Duration::from_millis(
-                *backoffs_ms.get(attempt_idx).unwrap_or(&3000),
-            ))
-            .await;
+            let wait_dur = Duration::from_millis(*backoffs_ms.get(attempt_idx).unwrap_or(&3000));
+            tokio::select! {
+                _ = recovery_token.cancelled() => {
+                    push_log(&engine.logs, "Crash recovery cancelled by user");
+                    break;
+                }
+                _ = tokio::time::sleep(wait_dur) => {}
+            }
+            if recovery_token.is_cancelled() {
+                push_log(&engine.logs, "Crash recovery cancelled by user");
+                break;
+            }
 
             let cand_name = profiles
                 .iter()
@@ -346,6 +346,14 @@ async fn handle_unexpected_core_exit(app: &AppHandle, engine: &SharedEngine) {
                 return;
             }
         }
+    }
+
+    // Only restore System Proxy after recovery attempts failed, were cancelled, or auto_failover is disabled
+    if let Err(e) = disable_system_proxy(&engine.paths.proxy_backup_file) {
+        push_log(
+            &engine.logs,
+            format!("Proxy restore warning after core crash: {e}"),
+        );
     }
 
     engine.is_connected.store(false, Ordering::SeqCst);

@@ -109,6 +109,7 @@ pub struct SharedEngine {
     pub live_stats: Mutex<LiveStats>,
     pub scan_cancel: Mutex<Option<CancellationToken>>,
     pub ai_check_cancel: Mutex<Option<CancellationToken>>,
+    pub recovery_cancel: Mutex<Option<CancellationToken>>,
     pub ai_check_generation: AtomicU64,
     pub is_connected: AtomicBool,
     pub connect_op_lock: Mutex<()>,
@@ -134,6 +135,7 @@ impl SharedEngine {
             live_stats: Mutex::new(LiveStats::default()),
             scan_cancel: Mutex::new(None),
             ai_check_cancel: Mutex::new(None),
+            recovery_cancel: Mutex::new(None),
             ai_check_generation: AtomicU64::new(0),
             is_connected: AtomicBool::new(false),
             connect_op_lock: Mutex::new(()),
@@ -150,6 +152,22 @@ impl SharedEngine {
         if let Some(tok) = slot.take() {
             tok.cancel();
         }
+    }
+
+    pub async fn cancel_active_recovery(&self) {
+        let mut slot = self.recovery_cancel.lock().await;
+        if let Some(tok) = slot.take() {
+            tok.cancel();
+        }
+    }
+
+    pub async fn begin_recovery_token(&self) -> CancellationToken {
+        let tok = CancellationToken::new();
+        let mut slot = self.recovery_cancel.lock().await;
+        if let Some(prev) = slot.replace(tok.clone()) {
+            prev.cancel();
+        }
+        tok
     }
 
     pub async fn probe_core_environment(&self) {
@@ -182,7 +200,10 @@ impl SharedEngine {
         let wfp_active = if let Some(ref guard) = *self.wfp_guard.lock().await {
             guard.verify_active()
         } else if helper_running {
-            send_helper_command(HelperRequest::QueryStatus)
+            tokio::task::spawn_blocking(|| send_helper_command(HelperRequest::QueryStatus))
+                .await
+                .ok()
+                .and_then(Result::ok)
                 .map(|r| r.ok && r.wfp_active)
                 .unwrap_or(false)
         } else {
@@ -242,66 +263,96 @@ impl SharedEngine {
         }
         let (_, helper_running) = query_helper_status();
         if helper_running {
-            return send_helper_command(HelperRequest::QueryStatus)
+            return tokio::task::spawn_blocking(|| send_helper_command(HelperRequest::QueryStatus))
+                .await
+                .ok()
+                .and_then(Result::ok)
                 .map(|r| r.ok && r.wfp_active)
                 .unwrap_or(false);
         }
         false
     }
 
-    pub async fn resolve_killswitch_endpoints(
+    pub async fn resolve_killswitch_rules(
         &self,
         prefs: &crate::types::AppPreferences,
         profiles: &[crate::types::ServerProfile],
         candidate_ids: &[i64],
-    ) -> Vec<String> {
-        let mut hosts_to_resolve: Vec<(String, u16)> = Vec::new();
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut hosts_to_resolve: Vec<(String, u16, Vec<String>)> = Vec::new();
         for id in candidate_ids.iter().take(10) {
             if let Some(p) = profiles.iter().find(|n| n.id == *id) {
                 let h = p.address.trim().to_string();
-                if !h.is_empty() && p.port > 0 {
-                    hosts_to_resolve.push((h, p.port));
+                let port_specs: Vec<String> = p
+                    .singbox_outbound
+                    .get("server_ports")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !h.is_empty() && (p.port > 0 || !port_specs.is_empty()) {
+                    hosts_to_resolve.push((h, p.port, port_specs));
                 }
             }
         }
+        let mut dns_servers: Vec<String> = Vec::new();
         if prefs.leak_guard.force_doh {
             if let Ok(parsed) = url::Url::parse(&prefs.leak_guard.doh_url) {
                 if let Some(host) = parsed.host_str() {
-                    hosts_to_resolve.push((host.to_string(), parsed.port_or_known_default().unwrap_or(443)));
+                    let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+                    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+                        dns_servers.push(ip.to_string());
+                    }
+                    hosts_to_resolve.push((
+                        host.to_string(),
+                        parsed.port_or_known_default().unwrap_or(443),
+                        Vec::new(),
+                    ));
                 }
             }
         }
 
         let mut endpoints: Vec<String> = Vec::new();
-        for (host, port) in hosts_to_resolve {
+        let mut port_ranges: Vec<String> = Vec::new();
+        for (host, port, range_specs) in hosts_to_resolve {
             if endpoints.len() >= 24 {
                 break;
             }
-            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                let s = std::net::SocketAddr::new(ip, port).to_string();
-                if !endpoints.contains(&s) {
-                    endpoints.push(s);
-                }
-                continue;
-            }
-            if let Ok(Ok(addrs)) = tokio::time::timeout(
+            let resolved_ips: Vec<std::net::IpAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                vec![ip]
+            } else if let Ok(Ok(addrs)) = tokio::time::timeout(
                 std::time::Duration::from_millis(600),
-                tokio::net::lookup_host((host.as_str(), port)),
+                tokio::net::lookup_host((host.as_str(), port.max(443))),
             )
             .await
             {
-                for addr in addrs.take(3) {
-                    let s = addr.to_string();
+                addrs.take(3).map(|a| a.ip()).collect()
+            } else {
+                Vec::new()
+            };
+            for ip in resolved_ips {
+                if port > 0 && endpoints.len() < 24 {
+                    let s = std::net::SocketAddr::new(ip, port).to_string();
                     if !endpoints.contains(&s) {
                         endpoints.push(s);
                     }
-                    if endpoints.len() >= 24 {
-                        break;
+                }
+                for spec in &range_specs {
+                    if crate::wfp_killswitch::parse_port_range_spec(spec).is_some()
+                        && port_ranges.len() < 16
+                    {
+                        let encoded = format!("{ip}|{spec}");
+                        if !port_ranges.contains(&encoded) {
+                            port_ranges.push(encoded);
+                        }
                     }
                 }
             }
         }
-        endpoints
+        (endpoints, port_ranges, dns_servers)
     }
 
     pub async fn apply_wfp_killswitch_with_endpoints(
@@ -309,9 +360,13 @@ impl SharedEngine {
         enabled: bool,
         expect_tun: bool,
         server_endpoints: Vec<String>,
+        port_ranges: Vec<String>,
+        dns_servers: Vec<String>,
     ) -> Result<bool, String> {
         let include_xray = self.paths.resolve_core_binary(CoreKind::Xray).is_some();
-        let (_, helper_running) = ensure_helper_started_if_installed();
+        let (_, helper_running) = tokio::task::spawn_blocking(ensure_helper_started_if_installed)
+            .await
+            .unwrap_or((false, false));
 
         if !enabled {
             {
@@ -319,12 +374,17 @@ impl SharedEngine {
                 *g = None;
             }
             if helper_running {
-                let _ = send_helper_command(HelperRequest::SetKillSwitch {
-                    enabled: false,
-                    allow_lan: true,
-                    server_endpoints: Vec::new(),
-                    include_xray: false,
-                });
+                let _ = tokio::task::spawn_blocking(|| {
+                    send_helper_command(HelperRequest::SetKillSwitch {
+                        enabled: false,
+                        allow_lan: true,
+                        server_endpoints: Vec::new(),
+                        port_ranges: Vec::new(),
+                        dns_servers: Vec::new(),
+                        include_xray: false,
+                    })
+                })
+                .await;
             }
             let mut rt = self.runtime.lock().await;
             rt.engine.wfp_killswitch_active = false;
@@ -333,12 +393,18 @@ impl SharedEngine {
         }
 
         if helper_running {
-            let resp = send_helper_command(HelperRequest::SetKillSwitch {
-                enabled: true,
-                allow_lan: true,
-                server_endpoints,
-                include_xray,
-            })?;
+            let resp = tokio::task::spawn_blocking(move || {
+                send_helper_command(HelperRequest::SetKillSwitch {
+                    enabled: true,
+                    allow_lan: true,
+                    server_endpoints,
+                    port_ranges,
+                    dns_servers,
+                    include_xray,
+                })
+            })
+            .await
+            .map_err(|e| format!("Helper IPC task failed: {e}"))??;
             if !resp.ok {
                 return Err(resp
                     .error
@@ -357,24 +423,43 @@ impl SharedEngine {
             );
         }
 
-        let (protected_sb, protected_xr) = resolve_protected_core_paths();
-        let singbox_path = protected_sb.or_else(|| {
-            self.paths
-                .resolve_core_binary(CoreKind::SingBox)
-                .map(|p| p.display().to_string())
-        });
-        let xray_path = protected_xr.or_else(|| {
-            self.paths
-                .resolve_core_binary(CoreKind::Xray)
-                .map(|p| p.display().to_string())
-        });
+        // In System Proxy mode without helper, match the exact binary spawned from runtime/core/
+        // so WFP ALE_APP_ID does not mismatch the helper copy under Program Files.
+        let singbox_path = self
+            .paths
+            .resolve_core_binary(CoreKind::SingBox)
+            .map(|p| p.display().to_string());
+        let xray_path = self
+            .paths
+            .resolve_core_binary(CoreKind::Xray)
+            .map(|p| p.display().to_string());
 
         let parsed_eps = crate::wfp_killswitch::parse_socket_addrs(&server_endpoints)?;
+        let parsed_ranges: Vec<crate::wfp_killswitch::EndpointPortRange> = port_ranges
+            .iter()
+            .filter_map(|raw| {
+                let (ip_part, range_part) = raw.rsplit_once('|')?;
+                let ip: std::net::IpAddr = ip_part.trim().parse().ok()?;
+                let (port_start, port_end) =
+                    crate::wfp_killswitch::parse_port_range_spec(range_part)?;
+                Some(crate::wfp_killswitch::EndpointPortRange {
+                    ip,
+                    port_start,
+                    port_end,
+                })
+            })
+            .collect();
+        let parsed_dns: Vec<std::net::IpAddr> = dns_servers
+            .iter()
+            .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
+            .collect();
         let cfg = KillSwitchConfig {
             allow_lan: true,
             singbox_path,
             xray_path,
             server_endpoints: parsed_eps,
+            port_ranges: parsed_ranges,
+            dns_servers: parsed_dns,
             expect_tun_interface: expect_tun,
         };
         // Activate new WFP guard BEFORE dropping previous guard -> atomic transition without fail-open gap
@@ -393,7 +478,13 @@ impl SharedEngine {
     pub async fn apply_wfp_killswitch(&self, enabled: bool) -> Result<bool, String> {
         if !enabled {
             return self
-                .apply_wfp_killswitch_with_endpoints(false, false, Vec::new())
+                .apply_wfp_killswitch_with_endpoints(
+                    false,
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
                 .await;
         }
         let (profiles, prefs) = {
@@ -403,7 +494,7 @@ impl SharedEngine {
         let (running_id, standby_ids, expect_tun) = {
             let rt = self.runtime.lock().await;
             (
-                rt.status.running_id.or(None),
+                rt.status.running_id,
                 rt.standby_ids.clone(),
                 rt.status.tun_active || prefs.mode.eq_ignore_ascii_case("tun"),
             )
@@ -416,11 +507,17 @@ impl SharedEngine {
             ids.push(bid);
         }
         ids.extend(standby_ids);
-        let endpoints = self
-            .resolve_killswitch_endpoints(&prefs, &profiles, &ids)
+        let (endpoints, port_ranges, dns_servers) = self
+            .resolve_killswitch_rules(&prefs, &profiles, &ids)
             .await;
-        self.apply_wfp_killswitch_with_endpoints(true, expect_tun, endpoints)
-            .await
+        self.apply_wfp_killswitch_with_endpoints(
+            true,
+            expect_tun,
+            endpoints,
+            port_ranges,
+            dns_servers,
+        )
+        .await
     }
 
     pub async fn persist_now(&self) {
@@ -475,19 +572,21 @@ impl SharedEngine {
 
     async fn stop_core_internal(&self, disable_wfp: bool) -> Result<(), String> {
         self.cancel_active_ai_check().await;
+        self.cancel_active_recovery().await;
         if disable_wfp {
             let _ = self.apply_wfp_killswitch(false).await;
         }
-        {
+        let running_opt = {
             let mut core_guard = self.core.lock().await;
-            if let Some(mut running) = core_guard.take() {
-                let up = running.uptime_secs();
-                running.stop().await;
-                push_log(
-                    &self.logs,
-                    format!("Stopped {} core (uptime {}s)", running.kind.as_str(), up),
-                );
-            }
+            core_guard.take()
+        };
+        if let Some(mut running) = running_opt {
+            let up = running.uptime_secs();
+            running.stop().await;
+            push_log(
+                &self.logs,
+                format!("Stopped {} core (uptime {}s)", running.kind.as_str(), up),
+            );
         }
 
         if let Err(e) = disable_system_proxy(&self.paths.proxy_backup_file) {
@@ -578,9 +677,27 @@ impl SharedEngine {
 
         let want_tun = prefs.mode.eq_ignore_ascii_case("tun");
         let (_, helper_running) = if want_tun || prefs.leak_guard.kill_switch_strict {
-            ensure_helper_started_if_installed()
+            tokio::task::spawn_blocking(ensure_helper_started_if_installed)
+                .await
+                .unwrap_or((false, false))
         } else {
             query_helper_status()
+        };
+
+        // When running System Proxy mode alongside SutemiHelper WFP Kill Switch,
+        // spawn the core binaries directly from the protected helper directory so
+        // their ALE_APP_ID matches the Helper Service's WFP allow rules.
+        let (singbox_bin, xray_bin) = if !want_tun
+            && helper_running
+            && (preserve_wfp || prefs.leak_guard.kill_switch_strict)
+        {
+            let (psb, pxr) = resolve_protected_core_paths();
+            (
+                psb.map(std::path::PathBuf::from).or(singbox_bin),
+                pxr.map(std::path::PathBuf::from).or(xray_bin),
+            )
+        } else {
+            (singbox_bin, xray_bin)
         };
 
         if want_tun && !is_process_elevated() && !helper_running {
@@ -714,9 +831,11 @@ impl SharedEngine {
                 push_log(&self.logs, format!("Windows Firewall warning: {e}"));
             }
         } else if helper_running {
-            let _ = send_helper_command(HelperRequest::EnsureFirewall {
-                include_xray: xray_bin.is_some(),
-            });
+            let include_xray = xray_bin.is_some();
+            let _ = tokio::task::spawn_blocking(move || {
+                send_helper_command(HelperRequest::EnsureFirewall { include_xray })
+            })
+            .await;
         }
 
         let mut active_pool: Vec<crate::types::ServerProfile> = profiles.clone();
@@ -938,17 +1057,24 @@ impl SharedEngine {
                 ks_candidate_ids.extend(standby_ids.iter().copied());
             }
         }
-        let ks_endpoints = if preserve_wfp || prefs.leak_guard.kill_switch_strict {
-            self.resolve_killswitch_endpoints(&prefs, &profiles, &ks_candidate_ids)
-                .await
-        } else {
-            Vec::new()
-        };
+        let (ks_endpoints, ks_port_ranges, ks_dns_servers) =
+            if preserve_wfp || prefs.leak_guard.kill_switch_strict {
+                self.resolve_killswitch_rules(&prefs, &profiles, &ks_candidate_ids)
+                    .await
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
 
         // Pre-authorize new endpoints in WFP BEFORE stopping previous core when preserve_wfp is true
         if preserve_wfp {
             let _ = self
-                .apply_wfp_killswitch_with_endpoints(true, want_tun, ks_endpoints.clone())
+                .apply_wfp_killswitch_with_endpoints(
+                    true,
+                    want_tun,
+                    ks_endpoints.clone(),
+                    ks_port_ranges.clone(),
+                    ks_dns_servers.clone(),
+                )
                 .await;
         }
 
@@ -1182,7 +1308,12 @@ impl SharedEngine {
 
         let mut sys_proxy_active = false;
         if !want_tun {
-            if let Err(e) = enable_system_proxy(&self.paths.proxy_backup_file, &endpoint) {
+            let sys_proxy_target = if report_kind == CoreKind::Xray {
+                format!("http={endpoint};https={endpoint}")
+            } else {
+                endpoint.clone()
+            };
+            if let Err(e) = enable_system_proxy(&self.paths.proxy_backup_file, &sys_proxy_target) {
                 running.stop().await;
                 restore_proxy_emergency_sync();
                 self.is_connected.store(false, Ordering::SeqCst);
@@ -1221,7 +1352,13 @@ impl SharedEngine {
 
         if prefs.leak_guard.kill_switch_strict {
             match self
-                .apply_wfp_killswitch_with_endpoints(true, want_tun, ks_endpoints)
+                .apply_wfp_killswitch_with_endpoints(
+                    true,
+                    want_tun,
+                    ks_endpoints,
+                    ks_port_ranges,
+                    ks_dns_servers,
+                )
                 .await
             {
                 Ok(active) if active => {
@@ -1513,6 +1650,8 @@ pub fn run() {
                     enabled: false,
                     allow_lan: true,
                     server_endpoints: Vec::new(),
+                    port_ranges: Vec::new(),
+                    dns_servers: Vec::new(),
                     include_xray: false,
                 });
             }

@@ -1189,7 +1189,79 @@ function sortProfilesAscendingByLatency() {
   });
 }
 
-function fetchText(urlStr, redirectsLeft = 4) {
+function isBlockedIpAddress(rawIp) {
+  const ip = String(rawIp || '').trim().toLowerCase();
+  if (!ip) return true;
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => Number.isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    if (ip === '::' || ip === '::1' || ip === '0:0:0:0:0:0:0:1' || ip === '0:0:0:0:0:0:0:0') return true;
+    const mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+    if (mapped) return isBlockedIpAddress(mapped[1]);
+    const first = ip.split(':')[0] || '';
+    const v = parseInt(first, 16);
+    if (!Number.isNaN(v)) {
+      if ((v & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+      if ((v & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+      if ((v & 0xff00) === 0xff00) return true; // multicast
+    }
+    return false;
+  }
+  return true;
+}
+
+function isBlockedHostname(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  if (h === 'metadata.google.internal' || h === 'metadata.goog') return true;
+  if (net.isIP(h)) return isBlockedIpAddress(h);
+  return false;
+}
+
+async function validatePublicHttpUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new Error('Invalid subscription URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported URL scheme '${parsed.protocol}': only http/https allowed`);
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (isBlockedHostname(host)) {
+    throw new Error(`Blocked local/private subscription host: ${host}`);
+  }
+  if (net.isIP(host)) {
+    return { parsed, pinned: { address: host, family: net.isIP(host) } };
+  }
+  const resolved = await dns.lookup(host, { all: true, verbatim: true });
+  if (!resolved || !resolved.length) {
+    throw new Error(`Could not resolve IP address for ${host}`);
+  }
+  for (const entry of resolved) {
+    if (isBlockedIpAddress(entry.address)) {
+      throw new Error(`Blocked private/local target IP ${entry.address} for host ${host}`);
+    }
+  }
+  return { parsed, pinned: { address: resolved[0].address, family: resolved[0].family || (net.isIP(resolved[0].address) || 4) } };
+}
+
+async function fetchText(urlStr, redirectsLeft = 4) {
+  const { parsed, pinned } = await validatePublicHttpUrl(urlStr);
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (err, val) => {
@@ -1199,29 +1271,49 @@ function fetchText(urlStr, redirectsLeft = 4) {
       if (err) reject(err);
       else resolve(val);
     };
-    const mod = String(urlStr).startsWith('http://') ? http : https;
-    const req = mod.get(urlStr, { timeout: 4000, headers: { 'User-Agent': 'Sutemi/2.0' } }, res => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
-        res.resume();
-        clearTimeout(hardTimer);
-        return fetchText(new URL(res.headers.location, urlStr).toString(), redirectsLeft - 1).then(
-          val => finish(null, val),
-          err => finish(err),
-        );
+    const mod = parsed.protocol === 'http:' ? http : https;
+    const req = mod.get(
+      parsed,
+      {
+        timeout: 4000,
+        headers: { 'User-Agent': 'Sutemi/2.0' },
+        lookup: (_hostname, opts, cb) => {
+          if (opts && opts.all) {
+            cb(null, [{ address: pinned.address, family: pinned.family }]);
+          } else {
+            cb(null, pinned.address, pinned.family);
+          }
+        },
+      },
+      res => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
+          res.resume();
+          clearTimeout(hardTimer);
+          let nextUrl;
+          try {
+            nextUrl = new URL(res.headers.location, parsed).toString();
+          } catch {
+            return finish(new Error('Invalid redirect URL'));
+          }
+          return fetchText(nextUrl, redirectsLeft - 1).then(
+            val => finish(null, val),
+            err => finish(err),
+          );
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          return finish(new Error(`HTTP ${res.statusCode}`));
+        }
+        const chunks = [];
+        let total = 0;
+        res.on('data', c => {
+          total += c.length;
+          if (total <= 8 * 1024 * 1024) chunks.push(c);
+        });
+        res.on('end', () => finish(null, Buffer.concat(chunks).toString('utf8')));
+        res.on('error', err => finish(err));
       }
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        res.resume();
-        return finish(new Error(`HTTP ${res.statusCode}`));
-      }
-      const chunks = [];
-      let total = 0;
-      res.on('data', c => {
-        total += c.length;
-        if (total <= 8 * 1024 * 1024) chunks.push(c);
-      });
-      res.on('end', () => finish(null, Buffer.concat(chunks).toString('utf8')));
-      res.on('error', err => finish(err));
-    });
+    );
     const hardTimer = setTimeout(() => {
       req.destroy(new Error('Request timed out after 4s'));
     }, 4000);
@@ -2014,9 +2106,9 @@ async function handleApi(req, res, urlPath) {
 
 function serveStatic(res, urlPath) {
   const clean = urlPath === '/' ? '/index.html' : urlPath;
-  const normalized = path.normalize(clean).replace(/^(\.\.[/\\])+/, '');
-  const fullPath = path.join(SRC_DIR, normalized);
-  if (!fullPath.startsWith(SRC_DIR)) {
+  const normalized = path.normalize(clean).replace(/^(\.\.[/\\])+/, '').replace(/^[/\\]+/, '');
+  const fullPath = path.resolve(SRC_DIR, normalized);
+  if (fullPath !== SRC_DIR && !fullPath.startsWith(SRC_DIR + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;

@@ -495,8 +495,45 @@ async fn check_https_data_plane_fallback() -> bool {
     }
 }
 
-async fn check_path_mtu() -> (DoctorCheckItem, Option<u16>) {
+pub fn resolve_mtu_recommendation(
+    iface_mtu: Option<u16>,
+    probed_l3: Option<u16>,
+    https_bulk_ok: bool,
+    sutemi_connected: bool,
+) -> (Option<u16>, bool) {
+    // When Sutemi is already connected, default route points at sutemi-tun0, whose MTU
+    // already includes tunnel encapsulation overhead; do not double-subtract 80 bytes.
+    if sutemi_connected {
+        return (None, true);
+    }
+    if let Some(l3_pmtu) = probed_l3 {
+        let effective_l3 = iface_mtu.map(|m| m.min(l3_pmtu)).unwrap_or(l3_pmtu);
+        return (Some(calculate_recommended_tun_mtu(effective_l3)), false);
+    }
+    if let Some(m) = iface_mtu {
+        return (Some(calculate_recommended_tun_mtu(m.min(1480))), false);
+    }
+    let rec = if https_bulk_ok { 1400 } else { 1360 };
+    (Some(rec), false)
+}
+
+async fn check_path_mtu(sutemi_connected: bool) -> (DoctorCheckItem, Option<u16>) {
     let started = Instant::now();
+    if sutemi_connected {
+        let ms = started.elapsed().as_millis().max(1) as u64;
+        let (rec_tun, _) = resolve_mtu_recommendation(None, None, true, true);
+        return (
+            DoctorCheckItem {
+                id: "pmtu".into(),
+                title: "Path MTU Discovery (DF)".into(),
+                status: "ok".into(),
+                summary: "Active tunnel detected (MTU check skipped)".into(),
+                detail: "Default route currently traverses the active VPN tunnel, whose MTU already accounts for encapsulation overhead. Disconnect to measure raw physical uplink Path MTU.".into(),
+                latency_ms: Some(ms),
+            },
+            rec_tun,
+        );
+    }
     #[cfg(windows)]
     let (iface_mtu, probed_l3) = tokio::task::spawn_blocking(|| {
         let if_mtu = query_default_interface_mtu();
@@ -704,7 +741,7 @@ pub async fn run_network_doctor(
         check_dns_vs_doh(),
         check_udp_quic(),
         check_tls_sni_dpi(),
-        check_path_mtu()
+        check_path_mtu(sutemi_connected)
     );
     let (proxy_item, stuck_proxy) = check_windows_proxy_and_core(paths, sutemi_connected);
 
@@ -821,5 +858,21 @@ mod tests {
         assert_eq!(calculate_recommended_tun_mtu(1420), 1340);
         assert_eq!(calculate_recommended_tun_mtu(1280), 1280);
         assert_eq!(calculate_recommended_tun_mtu(9000), 1420);
+    }
+
+    #[test]
+    fn mtu_recommendation_skips_double_subtraction_when_tun_connected() {
+        assert_eq!(
+            resolve_mtu_recommendation(Some(1400), Some(1400), true, true),
+            (None, true)
+        );
+        assert_eq!(
+            resolve_mtu_recommendation(Some(1500), Some(1500), true, false),
+            (Some(1420), false)
+        );
+        assert_eq!(
+            resolve_mtu_recommendation(Some(1480), None, true, false),
+            (Some(1400), false)
+        );
     }
 }

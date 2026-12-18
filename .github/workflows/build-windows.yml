@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows x64 (Sutemi Tauri v2 + sing-box)
+    name: Build Windows x64 (Sutemi Tauri v2 + sing-box + Xray-core)
     runs-on: windows-latest
 
     steps:
@@ -27,11 +27,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          if (Test-Path package-lock.json) {
-            Remove-Item -Force package-lock.json
-          }
-          npm install --no-audit --no-fund
-          if ($LASTEXITCODE -ne 0) { throw "npm dependency installation failed with exit code $LASTEXITCODE" }
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed with exit code $LASTEXITCODE" }
 
           npx tauri --version
           if ($LASTEXITCODE -ne 0) { throw "Tauri CLI verification failed with exit code $LASTEXITCODE" }
@@ -52,7 +49,7 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Download clean sing-box & Wintun Windows x64 binaries into runtime/core/
+      - name: Download clean sing-box, Xray-core & Wintun Windows x64 binaries into runtime/core/
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -106,12 +103,77 @@ jobs:
             return $release.tag_name
           }
 
+          $WINTUN_0141_SHA256 = "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51"
+
+          function Assert-FileSha256([string]$FilePath, [string]$ExpectedHash, [string]$Label) {
+            $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToUpperInvariant()
+            if (-not $ExpectedHash) {
+              Remove-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
+              throw "Missing published SHA-256 checksum for $Label (computed $actual)."
+            }
+            $expected = $ExpectedHash.Trim().ToUpperInvariant()
+            if ($actual -ne $expected) {
+              Remove-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
+              throw "SHA-256 mismatch for $Label! Expected $expected, got $actual."
+            }
+            Write-Host "SHA-256 verified ($Label): $actual"
+          }
+
+          function Resolve-ReleaseAssetSha256($Release, $Asset, [hashtable]$Headers) {
+            if ($Asset.digest -and ($Asset.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
+              return $Matches[1].ToUpperInvariant()
+            }
+            $escaped = [regex]::Escape($Asset.name)
+            $sidecar = $Release.assets | Where-Object {
+              $_.name -eq "$($Asset.name).sha256" -or
+              $_.name -eq "$($Asset.name).dgst" -or
+              $_.name -match '(?i)(sha256|checksums)'
+            } | Select-Object -First 1
+            if (-not $sidecar) {
+              return $null
+            }
+            $rawContent = (Invoke-WebRequest -Uri $sidecar.browser_download_url -Headers $Headers).Content
+            $text = if ($rawContent -is [byte[]]) {
+              [System.Text.Encoding]::UTF8.GetString($rawContent)
+            } else {
+              [string]$rawContent
+            }
+            foreach ($line in ($text -split "`r?`n")) {
+              if ($line -match "([0-9a-fA-F]{64}).*$escaped") {
+                return $Matches[1].ToUpperInvariant()
+              }
+              if ($line -match "(?i)SHA2-?256\(\s*$escaped\s*\)\s*=\s*([0-9a-fA-F]{64})") {
+                return $Matches[1].ToUpperInvariant()
+              }
+              if ($sidecar.name -eq "$($Asset.name).dgst" -and $line -match '(?i)^\s*SHA2?-?256\s*=\s*([0-9a-fA-F]{64})\b') {
+                return $Matches[1].ToUpperInvariant()
+              }
+              if ($sidecar.name -eq "$($Asset.name).sha256" -and $line -match '^\s*([0-9a-fA-F]{64})\b') {
+                return $Matches[1].ToUpperInvariant()
+              }
+            }
+            return $null
+          }
+
           try {
             $singBoxExe = Join-Path $CoreDir "sing-box.exe"
             $sbTag = "v1.11.15"
             if (-not (Test-Path $singBoxExe)) {
               $sbZip = Join-Path $TempDir "sing-box.zip"
-              $sbTag = Get-GitHubReleaseAsset "SagerNet/sing-box" "v1.11.15" '(?i)sing-box-.*-windows-amd64\.zip$' $sbZip
+              $sbApi = "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v1.11.15"
+              $sbHeaders = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "Sutemi-CI-Builder" }
+              if ($env:GH_TOKEN) { $sbHeaders["Authorization"] = "Bearer $($env:GH_TOKEN)" }
+              $sbRelease = Invoke-WithRetry -Label "GitHub release metadata (SagerNet/sing-box)" -Action {
+                Invoke-RestMethod -Uri $sbApi -Headers $sbHeaders
+              }
+              $sbAsset = $sbRelease.assets | Where-Object { $_.name -match '(?i)sing-box-.*-windows-amd64\.zip$' } | Select-Object -First 1
+              if (-not $sbAsset) { throw "No matching sing-box windows-amd64 zip asset in $($sbRelease.tag_name)" }
+              $sbTag = $sbRelease.tag_name
+              Invoke-WithRetry -Label "Asset download ($($sbAsset.name))" -Action {
+                Invoke-WebRequest -Uri $sbAsset.browser_download_url -OutFile $sbZip -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
+              }
+              $sbExpectedSha = Resolve-ReleaseAssetSha256 $sbRelease $sbAsset @{ "User-Agent" = "Sutemi-CI-Builder" }
+              Assert-FileSha256 $sbZip $sbExpectedSha $sbAsset.name
               $sbExtract = Join-Path $TempDir "sb"
               Expand-Archive -LiteralPath $sbZip -DestinationPath $sbExtract -Force
               $found = Get-ChildItem -Path $sbExtract -Filter "sing-box.exe" -File -Recurse | Select-Object -First 1
@@ -128,30 +190,61 @@ jobs:
 
             $wintunDll = Join-Path $CoreDir "wintun.dll"
             if (-not (Test-Path $wintunDll)) {
-              try {
-                $wtZip = Join-Path $TempDir "wintun.zip"
-                Invoke-WithRetry -Label "Wintun download" -Action {
-                  Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wtZip -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
-                }
-                $wtExtract = Join-Path $TempDir "wt"
-                Expand-Archive -LiteralPath $wtZip -DestinationPath $wtExtract -Force
-                $dll = Get-ChildItem -Path $wtExtract -Filter "wintun.dll" -File -Recurse | Where-Object { $_.DirectoryName -match 'amd64' } | Select-Object -First 1
-                if ($dll) {
-                  Copy-Item -LiteralPath $dll.FullName -Destination $wintunDll -Force
-                }
-              } catch {
-                Write-Host "Warning: Wintun fetch failed after retries ($($_.Exception.Message)); continuing without bundled wintun.dll."
+              $wtZip = Join-Path $TempDir "wintun.zip"
+              Invoke-WithRetry -Label "Wintun download" -Action {
+                Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wtZip -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
+              }
+              Assert-FileSha256 $wtZip $WINTUN_0141_SHA256 "wintun-0.14.1.zip"
+              $wtExtract = Join-Path $TempDir "wt"
+              Expand-Archive -LiteralPath $wtZip -DestinationPath $wtExtract -Force
+              $dll = Get-ChildItem -Path $wtExtract -Filter "wintun.dll" -File -Recurse | Where-Object { $_.DirectoryName -match 'amd64' } | Select-Object -First 1
+              if (-not $dll) { throw "wintun.dll (amd64) was not found inside wintun-0.14.1.zip" }
+              Copy-Item -LiteralPath $dll.FullName -Destination $wintunDll -Force
+            }
+
+            $xrayExe = Join-Path $CoreDir "xray.exe"
+            $xrayTag = "latest"
+            if (-not (Test-Path $xrayExe)) {
+              $xrZip = Join-Path $TempDir "xray.zip"
+              $xrApi = "https://api.github.com/repos/XTLS/Xray-core/releases/latest"
+              $xrHeaders = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "Sutemi-CI-Builder" }
+              if ($env:GH_TOKEN) { $xrHeaders["Authorization"] = "Bearer $($env:GH_TOKEN)" }
+              $xrRelease = Invoke-WithRetry -Label "GitHub release metadata (XTLS/Xray-core)" -Action {
+                Invoke-RestMethod -Uri $xrApi -Headers $xrHeaders
+              }
+              $xrAsset = $xrRelease.assets | Where-Object { $_.name -match '(?i)Xray-windows-64\.zip$' } | Select-Object -First 1
+              if (-not $xrAsset) { throw "No matching Xray-windows-64.zip asset in $($xrRelease.tag_name)" }
+              $xrayTag = $xrRelease.tag_name
+              Write-Host ("Downloading " + $xrAsset.name + " (" + [math]::Round($xrAsset.size / 1MB, 1) + " MB)...")
+              Invoke-WithRetry -Label "Asset download ($($xrAsset.name))" -Action {
+                Invoke-WebRequest -Uri $xrAsset.browser_download_url -OutFile $xrZip -Headers @{ "User-Agent" = "Sutemi-CI-Builder" }
+              }
+              $xrExpectedSha = Resolve-ReleaseAssetSha256 $xrRelease $xrAsset @{ "User-Agent" = "Sutemi-CI-Builder" }
+              Assert-FileSha256 $xrZip $xrExpectedSha $xrAsset.name
+              $xrExtract = Join-Path $TempDir "xray"
+              Expand-Archive -LiteralPath $xrZip -DestinationPath $xrExtract -Force
+              $foundXr = Get-ChildItem -Path $xrExtract -Filter "xray.exe" -File -Recurse | Select-Object -First 1
+              if (-not $foundXr) { throw "xray.exe was not found in $xrAsset.name" }
+              Copy-Item -LiteralPath $foundXr.FullName -Destination $xrayExe -Force
+              $xrLic = Get-ChildItem -Path $foundXr.DirectoryName -Filter "LICENSE*" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($xrLic) {
+                Copy-Item -LiteralPath $xrLic.FullName -Destination (Join-Path $CoreDir "LICENSE-xray.txt") -Force
               }
             }
+
+            & $xrayExe version
+            if ($LASTEXITCODE -ne 0) { throw "xray.exe failed self-check" }
 
             @(
               "Sutemi Bundled Open-Source Core Components"
               "=========================================="
               "1. sing-box ($sbTag) - https://github.com/SagerNet/sing-box (GPL-3.0-or-later)"
               "2. Wintun (0.14.1) - https://www.wintun.net/ (GPL-2.0 / Prebuilt Signed Binary)"
+              "3. Xray-core ($xrayTag) - https://github.com/XTLS/Xray-core (MPL-2.0)"
             ) | Set-Content -LiteralPath (Join-Path $CoreDir "NOTICE.txt") -Encoding UTF8
 
             if (-not (Test-Path $singBoxExe)) { throw "Missing required core binary: $singBoxExe" }
+            if (-not (Test-Path $xrayExe)) { throw "Missing required core binary: $xrayExe" }
             Write-Host "Clean core runtime files ready:"
             Get-ChildItem -Path $CoreDir -File | ForEach-Object {
               Write-Host (" - " + $_.Name + " (" + [math]::Round($_.Length / 1MB, 2) + " MB)")
@@ -195,9 +288,15 @@ jobs:
           if (-not $nsi) {
             throw "Generated installer.nsi not found under src-tauri\target\release\nsis"
           }
+          if (-not (Test-Path "runtime\core\xray.exe")) {
+            throw "xray.exe missing from runtime/core before NSIS packaging!"
+          }
           $nsiText = Get-Content -LiteralPath $nsi.FullName -Raw
           if (($nsiText -notmatch "sing-box\.exe") -and ($nsiText -notmatch "runtime[\\/]core")) {
             throw "NSIS installer script does not reference runtime/core or sing-box.exe! Check bundle.resources in src-tauri/tauri.conf.json."
+          }
+          if (($nsiText -notmatch "xray\.exe") -and ($nsiText -notmatch "runtime[\\/]core")) {
+            throw "NSIS installer script does not reference runtime/core or xray.exe! Check bundle.resources in src-tauri/tauri.conf.json."
           }
           if ($nsiText -notmatch "SutemiHelperService\.exe" -and ($nsiText -notmatch "runtime[\\/]core")) {
             throw "NSIS installer script does not reference SutemiHelperService.exe!"
@@ -206,7 +305,7 @@ jobs:
           if (-not $exe) {
             throw "NSIS installer .exe was not generated under src-tauri\target\release\bundle\nsis"
           }
-          Write-Host "Verified runtime/core + SutemiHelperService bundle inside $($nsi.FullName) -> $($exe.Name)."
+          Write-Host "Verified runtime/core (sing-box + xray + Wintun) + SutemiHelperService bundle inside $($nsi.FullName) -> $($exe.Name)."
 
       - name: Upload Windows NSIS installer (.exe)
         uses: actions/upload-artifact@v4

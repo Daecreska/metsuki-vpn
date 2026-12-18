@@ -363,7 +363,7 @@ impl RunningCore {
 
     pub async fn stop(&mut self) {
         if self.managed_via_helper {
-            let _ = send_helper_command(HelperRequest::StopTun);
+            let _ = tokio::task::spawn_blocking(|| send_helper_command(HelperRequest::StopTun)).await;
         }
         if let Some(mut bridge) = self.bridge_child.take() {
             let _ = bridge.start_kill();
@@ -390,12 +390,34 @@ pub fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: impl Into<String>) {
     }
 }
 
+pub fn strip_ansi_codes(input: &str) -> String {
+    if !input.contains('\x1b') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn push_proc_line(buf: &Arc<Mutex<Vec<String>>>, line: &str) {
+    let clean = strip_ansi_codes(line);
     if let Ok(mut guard) = buf.lock() {
         if guard.len() >= 60 {
             guard.remove(0);
         }
-        guard.push(line.to_string());
+        guard.push(clean);
     }
 }
 
@@ -469,7 +491,8 @@ fn spawn_raw_child(
         tauri::async_runtime::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let trimmed = line.trim();
+                let clean = strip_ansi_codes(&line);
+                let trimmed = clean.trim();
                 if !trimmed.is_empty() {
                     let formatted = format!("[{prefix}] {trimmed}");
                     push_proc_line(&proc_sink, &formatted);
@@ -486,7 +509,8 @@ fn spawn_raw_child(
         tauri::async_runtime::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let trimmed = line.trim();
+                let clean = strip_ansi_codes(&line);
+                let trimmed = clean.trim();
                 if !trimmed.is_empty() {
                     let formatted = format!("[{prefix}] {trimmed}");
                     push_proc_line(&proc_sink, &formatted);
@@ -673,14 +697,15 @@ pub async fn validate_singbox_config(bin_path: &Path, config_path: &Path) -> Res
             } else {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let stdout = String::from_utf8_lossy(&out.stdout);
-                let detail = stderr
-                    .lines()
-                    .chain(stdout.lines())
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("configuration check failed")
-                    .trim()
-                    .to_string();
+                let detail = strip_ansi_codes(
+                    stderr
+                        .lines()
+                        .chain(stdout.lines())
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("configuration check failed")
+                        .trim(),
+                );
                 Err(detail)
             }
         }
@@ -882,5 +907,12 @@ mod tests {
     #[test]
     fn job_guard_rejects_zero_pid() {
         assert!(JobGuard::create_and_assign(0).is_err());
+    }
+
+    #[test]
+    fn strip_ansi_codes_removes_sgr_sequences() {
+        let raw = "\x1b[36mINFO\x1b[0m[0001] started \x1b[1;32mOK\x1b[0m";
+        assert_eq!(strip_ansi_codes(raw), "INFO[0001] started OK");
+        assert_eq!(strip_ansi_codes("plain log line"), "plain log line");
     }
 }

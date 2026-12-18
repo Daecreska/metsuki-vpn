@@ -4,6 +4,9 @@ use serde::Serialize;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct SutemiPaths {
@@ -160,12 +163,14 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| format!("Failed to serialize JSON for {}: {e}", path.display()))?;
 
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        "{}.tmp.{}",
+        "{}.tmp.{}.{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("sutemi"),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let tmp_path = path.with_file_name(tmp_name);
 

@@ -1,18 +1,30 @@
 # Dependencies & JS build output
 node_modules/
 dist/
+build/
 
 # Rust / Tauri build artifacts (keep src-tauri/src, icons, capabilities tracked)
 src-tauri/target/
 
-# Local runtime state, databases, and logs
+# Local runtime state, legacy artifacts, databases, and logs
 data/
+runtime/throne/
+electron-builder.*
 *.log
 *.tmp
+*.dmp
+*.bak
 
-# Downloaded core binaries (fetched by setup.ps1 or GitHub Actions)
+# Downloaded core binaries & generated runtime files (fetched by setup.ps1 or GitHub Actions)
 runtime/core/*.exe
 runtime/core/*.dll
+runtime/core/*.zip
+runtime/core/NOTICE.txt
+runtime/core/LICENSE-*.txt
+
+# OS metadata
+.DS_Store
+Thumbs.db
 
 # Environment secrets
 .env

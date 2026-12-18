@@ -196,6 +196,21 @@ pub async fn fetch_exit_ip_info(proxy_url: &str) -> Option<ExitIpInfo> {
     fetch_exit_ip_info_with_client(&client).await
 }
 
+async fn read_text_capped(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    while buf.len() < max_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
 async fn probe_ai_endpoint(
     client: &Client,
     id: &str,
@@ -243,7 +258,7 @@ async fn probe_ai_endpoint(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_text_capped(resp, 65_536).await;
     let body_low = body.chars().take(6000).collect::<String>().to_ascii_lowercase();
 
     let geo_block = final_url.contains("sorry.google.com")
@@ -409,7 +424,7 @@ async fn probe_chatgpt_openai(client: &Client, exit_country: &str) -> AiServiceC
     if let Ok(resp) = api_res {
         let code = resp.status().as_u16();
         api_code = Some(code);
-        let body = resp.text().await.unwrap_or_default().to_ascii_lowercase();
+        let body = read_text_capped(resp, 65_536).await.to_ascii_lowercase();
         if body.contains("unsupported_country")
             || body.contains("not available in your country")
             || code == 451
@@ -442,7 +457,7 @@ async fn probe_chatgpt_openai(client: &Client, exit_country: &str) -> AiServiceC
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_text_capped(resp, 65_536).await;
             let body_low = body.chars().take(4000).collect::<String>().to_ascii_lowercase();
             Ok((code, cf_mit, body_low, elapsed))
         }
@@ -496,23 +511,28 @@ pub async fn measure_tunnel_speed_with_client(
     ];
 
     for (label, url) in endpoints {
-        let started = Instant::now();
-        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(12)).send().await {
+        if let Ok(mut resp) = client.get(&url).timeout(Duration::from_secs(6)).send().await {
             if resp.status().is_success() {
-                if let Ok(Ok(bytes)) =
-                    tokio::time::timeout(Duration::from_secs(12), resp.bytes()).await
-                {
-                    let len = bytes.len() as u64;
-                    let ms = started.elapsed().as_millis().max(1) as u64;
-                    if len >= 64_000 {
-                        let mbps = (len as f64 * 8.0) / (ms as f64 / 1000.0) / 1_000_000.0;
-                        return Ok(SpeedMeasureResult {
-                            download_mbps: (mbps * 10.0).round() / 10.0,
-                            bytes: len,
-                            elapsed_ms: ms,
-                            source: label.into(),
-                        });
+                // Start throughput timer AFTER TLS/TTFB headers arrive
+                let transfer_started = Instant::now();
+                let deadline = transfer_started + Duration::from_millis(4500);
+                let mut total_bytes: u64 = 0;
+                while Instant::now() < deadline {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(rem, resp.chunk()).await {
+                        Ok(Ok(Some(chunk))) => total_bytes += chunk.len() as u64,
+                        _ => break,
                     }
+                }
+                let ms = transfer_started.elapsed().as_millis().max(15) as u64;
+                if total_bytes >= 64_000 {
+                    let mbps = (total_bytes as f64 * 8.0) / (ms as f64 / 1000.0) / 1_000_000.0;
+                    return Ok(SpeedMeasureResult {
+                        download_mbps: (mbps * 10.0).round() / 10.0,
+                        bytes: total_bytes,
+                        elapsed_ms: ms,
+                        source: label.into(),
+                    });
                 }
             }
         }

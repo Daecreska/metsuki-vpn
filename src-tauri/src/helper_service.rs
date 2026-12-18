@@ -34,6 +34,10 @@ pub enum HelperRequest {
         #[serde(default)]
         server_endpoints: Vec<String>,
         #[serde(default)]
+        port_ranges: Vec<String>,
+        #[serde(default)]
+        dns_servers: Vec<String>,
+        #[serde(default)]
         include_xray: bool,
     },
     EnsureFirewall {
@@ -331,8 +335,15 @@ pub fn validate_and_sanitize_core_config(
             .into_iter()
             .collect();
 
+            if let Some(log) = root.get_mut("log").and_then(|v| v.as_object_mut()) {
+                log.remove("output");
+            }
+
             if let Some(exp) = root.get_mut("experimental").and_then(|v| v.as_object_mut()) {
+                exp.remove("cache_file");
                 if let Some(clash) = exp.get_mut("clash_api").and_then(|v| v.as_object_mut()) {
+                    clash.remove("external_ui");
+                    clash.remove("external_ui_download_url");
                     if let Some(ctrl) = clash.get("external_controller").and_then(|v| v.as_str()) {
                         let parsed: SocketAddr = ctrl.parse().map_err(|_| {
                             "Invalid clash_api.external_controller socket address".to_string()
@@ -344,6 +355,29 @@ pub fn validate_and_sanitize_core_config(
                 }
             }
 
+            if let Some(route) = root.get_mut("route").and_then(|v| v.as_object_mut()) {
+                if let Some(rule_sets) = route.get_mut("rule_set").and_then(|v| v.as_array_mut()) {
+                    rule_sets.retain(|rs| {
+                        let Some(obj) = rs.as_object() else {
+                            return false;
+                        };
+                        let is_local = obj
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.eq_ignore_ascii_case("local"))
+                            .unwrap_or(false);
+                        !is_local && !obj.contains_key("path")
+                    });
+                }
+            }
+
+            let strip_tls_paths = |obj: &mut serde_json::Map<String, Value>| {
+                if let Some(tls) = obj.get_mut("tls").and_then(|v| v.as_object_mut()) {
+                    tls.remove("certificate_path");
+                    tls.remove("key_path");
+                }
+            };
+
             let inbounds = root
                 .get_mut("inbounds")
                 .and_then(|v| v.as_array_mut())
@@ -354,6 +388,7 @@ pub fn validate_and_sanitize_core_config(
                 let obj = ib
                     .as_object_mut()
                     .ok_or_else(|| "Inbound entry must be object".to_string())?;
+                strip_tls_paths(obj);
                 let itype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if itype == "tun" {
                     saw_tun = true;
@@ -383,6 +418,7 @@ pub fn validate_and_sanitize_core_config(
                 let obj = ob
                     .as_object_mut()
                     .ok_or_else(|| "Outbound entry must be object".to_string())?;
+                strip_tls_paths(obj);
                 let otype = obj
                     .get("type")
                     .and_then(|v| v.as_str())
@@ -414,6 +450,10 @@ pub fn validate_and_sanitize_core_config(
             .collect();
 
             root.remove("api");
+            if let Some(log) = root.get_mut("log").and_then(|v| v.as_object_mut()) {
+                log.remove("access");
+                log.remove("error");
+            }
 
             let inbounds = root
                 .get("inbounds")
@@ -536,6 +576,125 @@ pub fn resolve_protected_core_paths() -> (Option<String>, Option<String>) {
     )
 }
 
+pub fn strip_trailing_path_seps(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    // Preserve Windows drive roots like "C:\" or POSIX root "/"
+    if trimmed.len() == 3
+        && trimmed.as_bytes()[1] == b':'
+        && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/')
+    {
+        return trimmed;
+    }
+    if trimmed == "/" {
+        return trimmed;
+    }
+    trimmed.trim_end_matches(['\\', '/'])
+}
+
+pub fn format_uac_install_args(caller_sid: &str, src_dir: &str) -> Result<String, String> {
+    if !is_valid_windows_sid(caller_sid) {
+        return Err(format!("Invalid caller SID for helper install: {caller_sid}"));
+    }
+    let clean_dir = strip_trailing_path_seps(src_dir);
+    if clean_dir.is_empty() || clean_dir.contains(['"', '\r', '\n', '\0']) {
+        return Err("Invalid helper source directory path".into());
+    }
+    // For Windows drive roots like "C:\", double the trailing backslash so it does not
+    // escape the closing double-quote under CommandLineToArgvW.
+    let quoted_dir = if clean_dir.ends_with('\\') {
+        format!("{clean_dir}\\")
+    } else {
+        clean_dir.to_string()
+    };
+    Ok(format!(
+        "--install-helper --caller-sid {caller_sid} --source-dir \"{quoted_dir}\""
+    ))
+}
+
+pub fn build_sc_create_bin_raw_arg(exe_path: &str) -> Result<String, String> {
+    let clean = strip_trailing_path_seps(exe_path);
+    if clean.is_empty() || clean.contains(['"', '\r', '\n', '\0']) {
+        return Err("Invalid helper executable path for sc.exe create".into());
+    }
+    // sc.exe parses its command line via CommandLineToArgvW; escaped inner quotes keep
+    // spaces inside "C:\Program Files\Sutemi\Helper\SutemiHelperService.exe" intact.
+    Ok(format!("binPath= \"\\\"{clean}\\\" --service\""))
+}
+
+pub fn helper_install_log_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut out = Vec::with_capacity(2);
+        let prog_data = std::env::var_os("ProgramData")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        out.push(prog_data.join("Sutemi").join("helper-install.log"));
+        if let Some(tmp) = std::env::var_os("TEMP").or_else(|| std::env::var_os("TMP")) {
+            if !tmp.is_empty() {
+                out.push(PathBuf::from(tmp).join("sutemi-helper-install.log"));
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        vec![PathBuf::from("/tmp/sutemi-helper-install.log")]
+    }
+}
+
+pub fn helper_install_log_mtime() -> Option<std::time::SystemTime> {
+    helper_install_log_candidates()
+        .into_iter()
+        .filter_map(|p| fs::metadata(p).ok().and_then(|m| m.modified().ok()))
+        .max()
+}
+
+fn select_last_install_log_line(contents: &str) -> Option<String> {
+    let lines: Vec<&str> = contents
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    if let Some(err_line) = lines
+        .iter()
+        .rev()
+        .find(|l| l.contains("ERROR:") || l.contains("FAILED:"))
+    {
+        return Some((*err_line).to_string());
+    }
+    lines.last().map(|l| (*l).to_string())
+}
+
+pub fn read_last_helper_install_log_line(
+    after: Option<std::time::SystemTime>,
+) -> Option<String> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for path in helper_install_log_candidates() {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if let Some(cutoff) = after {
+            if mtime <= cutoff {
+                continue;
+            }
+        }
+        match &best {
+            Some((prev, _)) if mtime <= *prev => {}
+            _ => best = Some((mtime, path)),
+        }
+    }
+    let (_, path) = best?;
+    let contents = fs::read_to_string(path).ok()?;
+    select_last_install_log_line(&contents)
+}
+
 // ============================================================================
 // Windows Firewall (Outbound-Only + Legacy Inbound Cleanup + Exit-Code Checks)
 // ============================================================================
@@ -570,28 +729,40 @@ pub fn ensure_windows_firewall_rules_sync(
         if !Path::new(program).is_file() {
             return Ok(());
         }
-        let check = Command::new("netsh")
-            .args(["advfirewall", "firewall", "show", "rule", &format!("name={name}")])
+        // Locale-independent verification via NetSecurity PowerShell module (exit code 0 only if
+        // exact Enabled Outbound Allow rule matches the target binary path).
+        let ps_check = r#"
+$ErrorActionPreference = 'Stop'
+$rules = @(Get-NetFirewallRule -DisplayName $env:SUTEMI_FW_NAME -ErrorAction SilentlyContinue)
+if ($rules.Count -eq 0) { exit 2 }
+foreach ($r in $rules) {
+  if ($r.Direction -ne 'Outbound' -or $r.Action -ne 'Allow' -or $r.Enabled -ne 'True') { exit 3 }
+  $app = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $r
+  if (-not $app -or $app.Program.ToLowerInvariant() -ne $env:SUTEMI_FW_PROG.ToLowerInvariant()) { exit 4 }
+}
+exit 0
+"#;
+        let check = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_check])
+            .env("SUTEMI_FW_NAME", name)
+            .env("SUTEMI_FW_PROG", program)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if let Ok(out) = check {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-                if text.contains(&program.to_ascii_lowercase()) && !text.contains("in") {
-                    return Ok(());
-                }
-                let _ = Command::new("netsh")
-                    .args(["advfirewall", "firewall", "delete", "rule", &format!("name={name}")])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
+            .status();
+        if let Ok(status) = check {
+            if status.success() {
+                return Ok(());
             }
         }
+        let _ = Command::new("netsh")
+            .args(["advfirewall", "firewall", "delete", "rule", &format!("name={name}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
 
         let st = Command::new("netsh")
             .args([
@@ -657,21 +828,25 @@ mod win_helper {
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-        ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        ERROR_PIPE_CONNECTED, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     };
     use windows_sys::Win32::Security::{
         EqualSid, GetAce, GetAclInformation, GetFileSecurityW, GetSecurityDescriptorDacl,
-        GetTokenInformation, RevertToSelf, SetFileSecurityW, TokenUser, AclSizeInformation,
-        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-        TOKEN_QUERY, TOKEN_USER,
+        GetSecurityDescriptorOwner, GetTokenInformation, RevertToSelf, SetFileSecurityW, TokenUser,
+        AclSizeInformation, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FlushFileBuffers, GetFileAttributesW, ReadFile, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_OVERLAPPED, INVALID_FILE_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
+        CreateFileW, FlushFileBuffers, GetFileAttributesW, GetFileInformationByHandle, ReadFile,
+        WriteFile, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+        FILE_GENERIC_READ, FILE_SHARE_READ, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
@@ -1296,19 +1471,113 @@ mod win_helper {
         Err("SutemiHelperService.exe not found in runtime/core/. Rebuild or run setup.".into())
     }
 
+    struct InstallLog {
+        file: Option<File>,
+    }
+
+    impl InstallLog {
+        fn open() -> Self {
+            const LOG_SDDL: &str = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GR;;;AU)";
+            for path in helper_install_log_candidates() {
+                let Some(parent) = path.parent() else {
+                    continue;
+                };
+                if verify_no_reparse_in_ancestors(parent).is_err() {
+                    continue;
+                }
+                if fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+                if path.exists() && is_reparse_point(&path) {
+                    continue;
+                }
+                // Lock down %ProgramData%\Sutemi so only SYSTEM/Admins can write the install log
+                if path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("Sutemi"))
+                    .unwrap_or(false)
+                {
+                    let _ = apply_protected_sddl(parent, LOG_SDDL);
+                }
+                if let Ok(file) = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                {
+                    let _ = apply_protected_sddl(&path, LOG_SDDL);
+                    return Self { file: Some(file) };
+                }
+            }
+            Self { file: None }
+        }
+
+        fn line(&mut self, msg: &str) {
+            if let Some(f) = self.file.as_mut() {
+                let ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f");
+                let clean = msg.replace(['\r', '\n'], " ");
+                let _ = writeln!(f, "[{ts}] {clean}");
+                let _ = f.flush();
+            }
+        }
+
+        fn fail(&mut self, msg: &str) -> i32 {
+            self.line(&format!("ERROR: {msg}"));
+            1
+        }
+    }
+
+    fn collapse_output_line(bytes: &[u8]) -> String {
+        let s = String::from_utf8_lossy(bytes);
+        let collapsed: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if collapsed.is_empty() {
+            "<empty>".to_string()
+        } else {
+            collapsed.join(" | ").chars().take(360).collect()
+        }
+    }
+
+    fn run_sc_logged(
+        log: &mut InstallLog,
+        label: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("sc.exe");
+        configure(&mut cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output().map_err(|e| {
+            let msg = format!("sc.exe {label} spawn failed: {e}");
+            log.line(&format!("ERROR: {msg}"));
+            msg
+        })?;
+        let code = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "none".into());
+        log.line(&format!(
+            "sc.exe {label}: exit={code} stdout={} stderr={}",
+            collapse_output_line(&out.stdout),
+            collapse_output_line(&out.stderr)
+        ));
+        Ok(out)
+    }
+
     pub fn install_helper_service_with_uac() -> Result<(), String> {
         let src_dir = resolve_bundled_helper_source_dir()?;
         let service_exe = src_dir.join("SutemiHelperService.exe");
         let caller_sid = get_current_process_user_sid()?;
-        let args = format!(
-            "--install-helper --caller-sid {caller_sid} --source-dir \"{}\"",
-            src_dir.display()
-        );
+        let args = format_uac_install_args(&caller_sid, &src_dir.to_string_lossy())?;
 
         let verb = to_wide_null("runas");
         let file_w = to_wide_null(&service_exe.to_string_lossy());
         let params = to_wide_null(&args);
-        let dir_w = to_wide_null(&src_dir.to_string_lossy());
+        let dir_w = to_wide_null(strip_trailing_path_seps(&src_dir.to_string_lossy()));
 
         let res = unsafe {
             ShellExecuteW(
@@ -1340,48 +1609,95 @@ mod win_helper {
     }
 
     pub fn run_install_helper_elevated() -> i32 {
+        let mut log = InstallLog::open();
+        log.line(&format!(
+            "START SutemiHelper elevated installer (pid={})",
+            std::process::id()
+        ));
+
         let caller_sid = match parse_arg_value("--caller-sid") {
             Some(s) if is_valid_windows_sid(&s) => s,
-            Some(_) => return 1,
+            Some(bad) => return log.fail(&format!("invalid --caller-sid value: {bad}")),
             None => match get_current_process_user_sid() {
                 Ok(s) => s,
-                Err(_) => return 1,
+                Err(e) => return log.fail(&format!("failed to resolve caller SID: {e}")),
             },
         };
+        log.line(&format!("caller_sid={caller_sid}"));
 
         let src_dir = if let Some(raw_dir) = parse_arg_value("--source-dir") {
-            let p = PathBuf::from(raw_dir);
+            let cleaned = strip_trailing_path_seps(&raw_dir);
+            let p = PathBuf::from(cleaned);
+            log.line(&format!("arg --source-dir={}", p.display()));
             if p.join("SutemiHelperService.exe").is_file() {
                 p
             } else {
+                log.line("SutemiHelperService.exe missing in --source-dir, falling back to bundle lookup");
                 match resolve_bundled_helper_source_dir() {
                     Ok(d) => d,
-                    Err(_) => return 1,
+                    Err(e) => return log.fail(&format!("source dir fallback failed: {e}")),
                 }
             }
         } else {
             match resolve_bundled_helper_source_dir() {
                 Ok(d) => d,
-                Err(_) => return 1,
+                Err(e) => return log.fail(&format!("source dir lookup failed: {e}")),
             }
         };
+        log.line(&format!("resolved src_dir={}", src_dir.display()));
 
         let helper_dir = resolve_protected_helper_dir();
         let runtime_dir = helper_dir.join("runtime");
+        log.line(&format!("target helper_dir={}", helper_dir.display()));
 
-        let _ = Command::new("sc.exe")
-            .args(["stop", HELPER_SERVICE_NAME])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        std::thread::sleep(Duration::from_millis(350));
-        let _ = Command::new("sc.exe")
-            .args(["delete", HELPER_SERVICE_NAME])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        std::thread::sleep(Duration::from_millis(350));
+        let _ = run_sc_logged(&mut log, "stop", |c| {
+            c.args(["stop", HELPER_SERVICE_NAME]);
+        });
+        let _ = run_sc_logged(&mut log, "delete", |c| {
+            c.args(["delete", HELPER_SERVICE_NAME]);
+        });
 
-        if fs::create_dir_all(&helper_dir).is_err() || fs::create_dir_all(&runtime_dir).is_err() {
-            return 1;
+        let delete_deadline = Instant::now() + Duration::from_secs(5);
+        let mut deleted_cleanly = false;
+        while Instant::now() < delete_deadline {
+            unsafe {
+                let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+                if scm.is_null() {
+                    log.line(&format!(
+                        "OpenSCManagerW during delete wait failed: err={}",
+                        GetLastError()
+                    ));
+                    break;
+                }
+                let svc_w = to_wide_null(HELPER_SERVICE_NAME);
+                let svc = OpenServiceW(scm, svc_w.as_ptr(), SERVICE_QUERY_STATUS);
+                if svc.is_null() {
+                    let err = GetLastError();
+                    CloseServiceHandle(scm);
+                    if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                        deleted_cleanly = true;
+                        break;
+                    }
+                } else {
+                    CloseServiceHandle(svc);
+                    CloseServiceHandle(scm);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        log.line(&format!("service delete wait done: deleted_cleanly={deleted_cleanly}"));
+
+        if let Err(e) = fs::create_dir_all(&helper_dir) {
+            return log.fail(&format!(
+                "create_dir_all({}) failed: {e}",
+                helper_dir.display()
+            ));
+        }
+        if let Err(e) = fs::create_dir_all(&runtime_dir) {
+            return log.fail(&format!(
+                "create_dir_all({}) failed: {e}",
+                runtime_dir.display()
+            ));
         }
 
         // Protected ACL: SYSTEM & Builtin Admins have Full Control; Authenticated Users Read+Execute only; inheritance blocked
@@ -1389,38 +1705,59 @@ mod win_helper {
         // Protected runtime/manifest ACL: SYSTEM & Builtin Admins ONLY
         const RUNTIME_SDDL: &str = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)";
 
-        if apply_protected_sddl(&helper_dir, DIR_BIN_SDDL).is_err()
-            || apply_protected_sddl(&runtime_dir, RUNTIME_SDDL).is_err()
-        {
-            return 1;
+        if let Err(e) = apply_protected_sddl(&helper_dir, DIR_BIN_SDDL) {
+            return log.fail(&format!(
+                "apply_protected_sddl({}) failed: {e}",
+                helper_dir.display()
+            ));
         }
+        if let Err(e) = apply_protected_sddl(&runtime_dir, RUNTIME_SDDL) {
+            return log.fail(&format!(
+                "apply_protected_sddl({}) failed: {e}",
+                runtime_dir.display()
+            ));
+        }
+        log.line("protected directories and ACLs configured");
 
-        let install_file = |name: &str, required: bool| -> Result<Option<String>, ()> {
+        let mut install_file = |name: &str, required: bool| -> Result<Option<String>, String> {
             let src = src_dir.join(name);
             if !src.is_file() {
-                return if required { Err(()) } else { Ok(None) };
+                return if required {
+                    Err(format!("required file missing: {}", src.display()))
+                } else {
+                    log.line(&format!("optional file skipped (missing): {name}"));
+                    Ok(None)
+                };
             }
             let dst = helper_dir.join(name);
-            if fs::copy(&src, &dst).is_err() {
-                return Err(());
-            }
-            if apply_protected_sddl(&dst, DIR_BIN_SDDL).is_err() {
-                return Err(());
-            }
-            sha256_file(&dst).map(Some).map_err(|_| ())
+            fs::copy(&src, &dst).map_err(|e| {
+                format!("copy {} -> {} failed: {e}", src.display(), dst.display())
+            })?;
+            apply_protected_sddl(&dst, DIR_BIN_SDDL)
+                .map_err(|e| format!("apply_protected_sddl({}) failed: {e}", dst.display()))?;
+            let hash = sha256_file(&dst)
+                .map_err(|e| format!("sha256_file({}) failed: {e}", dst.display()))?;
+            log.line(&format!("installed {name} sha256={hash}"));
+            Ok(Some(hash))
         };
 
-        let Ok(Some(helper_sha)) = install_file("SutemiHelperService.exe", true) else {
-            return 1;
+        let helper_sha = match install_file("SutemiHelperService.exe", true) {
+            Ok(Some(h)) => h,
+            Ok(None) => return log.fail("SutemiHelperService.exe missing"),
+            Err(e) => return log.fail(&e),
         };
-        let Ok(Some(singbox_sha)) = install_file("sing-box.exe", true) else {
-            return 1;
+        let singbox_sha = match install_file("sing-box.exe", true) {
+            Ok(Some(h)) => h,
+            Ok(None) => return log.fail("sing-box.exe missing"),
+            Err(e) => return log.fail(&e),
         };
-        let Ok(xray_sha) = install_file("xray.exe", false) else {
-            return 1;
+        let xray_sha = match install_file("xray.exe", false) {
+            Ok(h) => h,
+            Err(e) => return log.fail(&e),
         };
-        let Ok(wintun_sha) = install_file("wintun.dll", false) else {
-            return 1;
+        let wintun_sha = match install_file("wintun.dll", false) {
+            Ok(h) => h,
+            Err(e) => return log.fail(&e),
         };
 
         let manifest = HelperManifest {
@@ -1432,80 +1769,92 @@ mod win_helper {
             wintun_sha256: wintun_sha,
         };
         let manifest_path = helper_dir.join("manifest.json");
-        let Ok(manifest_bytes) = serde_json::to_vec_pretty(&manifest) else {
-            return 1;
+        let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
+            Ok(b) => b,
+            Err(e) => return log.fail(&format!("manifest serialize failed: {e}")),
         };
-        if fs::write(&manifest_path, manifest_bytes).is_err()
-            || apply_protected_sddl(&manifest_path, RUNTIME_SDDL).is_err()
-        {
-            return 1;
+        if let Err(e) = fs::write(&manifest_path, manifest_bytes) {
+            return log.fail(&format!(
+                "manifest write({}) failed: {e}",
+                manifest_path.display()
+            ));
         }
+        if let Err(e) = apply_protected_sddl(&manifest_path, RUNTIME_SDDL) {
+            return log.fail(&format!(
+                "apply_protected_sddl({}) failed: {e}",
+                manifest_path.display()
+            ));
+        }
+        log.line("manifest.json written and locked");
 
         let installed_exe = helper_dir.join("SutemiHelperService.exe");
-        let bin_arg = format!("\"{}\" --service", installed_exe.display());
+        let bin_raw = match build_sc_create_bin_raw_arg(&installed_exe.to_string_lossy()) {
+            Ok(s) => s,
+            Err(e) => return log.fail(&e),
+        };
+        log.line(&format!("sc.exe create arg: {bin_raw}"));
 
-        let create_res = Command::new("sc.exe")
-            .args([
-                "create",
-                HELPER_SERVICE_NAME,
-                &format!("binPath= {bin_arg}"),
-                "start= demand",
-                "obj= LocalSystem",
-                "DisplayName= Sutemi VPN Helper",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-
-        if !create_res.map(|s| s.success()).unwrap_or(false) {
-            return 1;
+        let create_out = match run_sc_logged(&mut log, "create", |c| {
+            c.args(["create", HELPER_SERVICE_NAME])
+                .raw_arg(&bin_raw)
+                .raw_arg("start= demand")
+                .raw_arg("obj= LocalSystem")
+                .raw_arg("DisplayName= \"Sutemi VPN Helper\"");
+        }) {
+            Ok(o) => o,
+            Err(_) => return 1,
+        };
+        if !create_out.status.success() {
+            return log.fail(&format!(
+                "sc.exe create failed (exit={:?}): stdout={} stderr={}",
+                create_out.status.code(),
+                collapse_output_line(&create_out.stdout),
+                collapse_output_line(&create_out.stderr)
+            ));
         }
 
-        let _ = Command::new("sc.exe")
-            .args([
+        let _ = run_sc_logged(&mut log, "description", |c| {
+            c.args([
                 "description",
                 HELPER_SERVICE_NAME,
                 "Privileged service managing Sutemi TUN adapter and WFP Kill Switch",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+            ]);
+        });
 
         // Restrict service SCM permissions: SYSTEM/Admins full control; authorized user SID allowed ONLY query+start
         let svc_sddl = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCRP;;;{caller_sid})");
-        let _ = Command::new("sc.exe")
-            .args(["sdset", HELPER_SERVICE_NAME, &svc_sddl])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        let _ = run_sc_logged(&mut log, "sdset", |c| {
+            c.args(["sdset", HELPER_SERVICE_NAME, &svc_sddl]);
+        });
 
-        let start_res = Command::new("sc.exe")
-            .args(["start", HELPER_SERVICE_NAME])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-
-        if !start_res.map(|s| s.success()).unwrap_or(false) {
-            return 1;
+        let start_out = match run_sc_logged(&mut log, "start", |c| {
+            c.args(["start", HELPER_SERVICE_NAME]);
+        }) {
+            Ok(o) => o,
+            Err(_) => return 1,
+        };
+        if !start_out.status.success() {
+            return log.fail(&format!(
+                "sc.exe start failed (exit={:?}): stdout={} stderr={}",
+                start_out.status.code(),
+                collapse_output_line(&start_out.stdout),
+                collapse_output_line(&start_out.stderr)
+            ));
         }
 
         // Wait until SCM reports SERVICE_RUNNING AND Named Pipe answers Ping
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if query_helper_status().1 {
+                log.line("SUCCESS: SutemiHelper service is running and pipe answered Ping");
                 return 0;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        1
+        let (installed, running) = query_helper_status();
+        log.fail(&format!(
+            "timed out waiting for helper pipe Ping (installed={installed}, running={running})"
+        ))
     }
 
     fn spawn_service_process(
@@ -1537,24 +1886,144 @@ mod win_helper {
         Ok((child, job))
     }
 
+    fn verify_no_reparse_in_ancestors(path: &Path) -> Result<(), String> {
+        let mut cur = Some(path);
+        while let Some(p) = cur {
+            if is_reparse_point(p) {
+                return Err(format!(
+                    "Refusing symlink/reparse point in path '{}'",
+                    p.display()
+                ));
+            }
+            let parent = p.parent();
+            if parent == Some(p) {
+                break;
+            }
+            cur = parent;
+        }
+        Ok(())
+    }
+
+    fn verify_file_owner_authorized(path: &Path, authorized_sid: &str) -> Result<(), String> {
+        unsafe {
+            let path_w = to_wide_null(&path.to_string_lossy());
+            let mut needed: u32 = 0;
+            GetFileSecurityW(path_w.as_ptr(), OWNER_SECURITY_INFORMATION, null_mut(), 0, &mut needed);
+            if needed == 0 {
+                return Err(format!("Cannot inspect owner of '{}'", path.display()));
+            }
+            let mut buf = vec![0u8; needed as usize];
+            if GetFileSecurityW(
+                path_w.as_ptr(),
+                OWNER_SECURITY_INFORMATION,
+                buf.as_mut_ptr() as PSECURITY_DESCRIPTOR,
+                needed,
+                &mut needed,
+            ) == 0
+            {
+                return Err(format!(
+                    "GetFileSecurityW(owner) failed on '{}': {}",
+                    path.display(),
+                    GetLastError()
+                ));
+            }
+            let mut owner_sid: *mut c_void = null_mut();
+            let mut defaulted: i32 = 0;
+            if GetSecurityDescriptorOwner(
+                buf.as_ptr() as PSECURITY_DESCRIPTOR,
+                &mut owner_sid,
+                &mut defaulted,
+            ) == 0
+                || owner_sid.is_null()
+            {
+                return Err(format!("Missing owner SID on '{}'", path.display()));
+            }
+            let mut wide_sid: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(owner_sid, &mut wide_sid) == 0 || wide_sid.is_null() {
+                return Err("Failed converting file owner SID".into());
+            }
+            let mut len = 0usize;
+            while *wide_sid.add(len) != 0 {
+                len += 1;
+            }
+            let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(wide_sid, len));
+            LocalFree(wide_sid as _);
+            let allowed = sid_str == authorized_sid
+                || sid_str == "S-1-5-18"
+                || sid_str == "S-1-5-32-544";
+            if !allowed {
+                return Err(format!(
+                    "Unauthorized owner SID '{sid_str}' on config '{}'",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn read_verified_client_config(path: &Path, manifest: &HelperManifest) -> Result<String, String> {
+        verify_no_reparse_in_ancestors(path)?;
+        verify_file_owner_authorized(path, &manifest.authorized_user_sid)?;
+        unsafe {
+            let path_w = to_wide_null(&path.to_string_lossy());
+            let handle = CreateFileW(
+                path_w.as_ptr(),
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                return Err(format!(
+                    "Cannot open config '{}': {}",
+                    path.display(),
+                    GetLastError()
+                ));
+            }
+            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+            if GetFileInformationByHandle(handle, &mut info) == 0 {
+                let err = GetLastError();
+                CloseHandle(handle);
+                return Err(format!("GetFileInformationByHandle failed: {err}"));
+            }
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                CloseHandle(handle);
+                return Err("Refusing symlink/reparse point config file".into());
+            }
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                CloseHandle(handle);
+                return Err("Config path is a directory, not a regular file".into());
+            }
+            let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+            if size > MAX_CONFIG_FILE_BYTES {
+                CloseHandle(handle);
+                return Err("Config file exceeds 2 MiB limit".into());
+            }
+            let mut file = File::from_raw_handle(handle as _);
+            let mut buf = Vec::with_capacity(size.min(MAX_CONFIG_FILE_BYTES) as usize);
+            file.by_ref()
+                .take(MAX_CONFIG_FILE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Failed reading config '{}': {e}", path.display()))?;
+            if buf.len() as u64 > MAX_CONFIG_FILE_BYTES {
+                return Err("Config file exceeds 2 MiB limit".into());
+            }
+            String::from_utf8(buf).map_err(|_| "Config file is not valid UTF-8".into())
+        }
+    }
+
     fn stage_verified_config(
         client_config_path: &str,
         expected_client_name: &str,
         kind: CoreKind,
         is_bridge: bool,
         staged_name: &str,
+        manifest: &HelperManifest,
     ) -> Result<(PathBuf, String), String> {
         let valid_path = validate_client_config_path_lexical(client_config_path, expected_client_name)?;
-        if is_reparse_point(&valid_path) {
-            return Err("Refusing symlink/reparse point config file".into());
-        }
-        let meta = fs::metadata(&valid_path)
-            .map_err(|e| format!("Cannot stat config '{}': {e}", valid_path.display()))?;
-        if !meta.is_file() || meta.len() > MAX_CONFIG_FILE_BYTES {
-            return Err("Config file missing, not regular file, or exceeds 2 MiB limit".into());
-        }
-        let raw = fs::read_to_string(&valid_path)
-            .map_err(|e| format!("Failed reading config '{}': {e}", valid_path.display()))?;
+        let raw = read_verified_client_config(&valid_path, manifest)?;
         let sanitized = validate_and_sanitize_core_config(kind, is_bridge, &raw)?;
 
         let runtime_dir = resolve_protected_helper_dir().join("runtime");
@@ -1657,6 +2126,8 @@ mod win_helper {
                 enabled,
                 allow_lan,
                 server_endpoints,
+                port_ranges,
+                dns_servers,
                 include_xray,
             } => {
                 if !enabled {
@@ -1671,12 +2142,32 @@ mod win_helper {
                     Ok(eps) => eps,
                     Err(e) => return build_status_response(&mut st, false, Some(e), true),
                 };
+                let parsed_ranges: Vec<wfp_killswitch::EndpointPortRange> = port_ranges
+                    .iter()
+                    .filter_map(|raw| {
+                        let (ip_part, range_part) = raw.rsplit_once('|')?;
+                        let ip: IpAddr = ip_part.trim().parse().ok()?;
+                        let (port_start, port_end) =
+                            wfp_killswitch::parse_port_range_spec(range_part)?;
+                        Some(wfp_killswitch::EndpointPortRange {
+                            ip,
+                            port_start,
+                            port_end,
+                        })
+                    })
+                    .collect();
+                let parsed_dns: Vec<IpAddr> = dns_servers
+                    .iter()
+                    .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+                    .collect();
                 let (tun_alive, _, _, _, _) = st.inspect_tun();
                 let cfg = KillSwitchConfig {
                     allow_lan,
                     singbox_path: sb_app,
                     xray_path: xr_app,
                     server_endpoints: parsed_eps,
+                    port_ranges: parsed_ranges,
+                    dns_servers: parsed_dns,
                     expect_tun_interface: tun_alive,
                 };
                 // Atomic update: activate & commit new WFP session/sublayer BEFORE dropping previous one (zero fail-open window)
@@ -1722,6 +2213,7 @@ mod win_helper {
                     CoreKind::SingBox,
                     false,
                     "active-config.json",
+                    manifest,
                 ) {
                     Ok(v) => v,
                     Err(e) => return build_status_response(&mut st, false, Some(e), fw_ok),
@@ -1750,6 +2242,7 @@ mod win_helper {
                         CoreKind::Xray,
                         true,
                         "active-bridge.json",
+                        manifest,
                     ) {
                         Ok(v) => v,
                         Err(e) => return build_status_response(&mut st, false, Some(e), fw_ok),
@@ -1924,6 +2417,54 @@ mod win_helper {
         }
     }
 
+    fn write_overlapped_all(pipe: HANDLE, data: &[u8], timeout_ms: u32) -> Result<(), String> {
+        unsafe {
+            let ev = CreateEventW(null(), 1, 0, null());
+            if ev.is_null() {
+                return Err("CreateEventW failed".into());
+            }
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+            let mut offset = 0usize;
+            while offset < data.len() {
+                let mut ov: OVERLAPPED = std::mem::zeroed();
+                ov.hEvent = ev;
+                let mut written: u32 = 0;
+                let slice = &data[offset..];
+                let chunk_len = slice.len().min(65536) as u32;
+                let ok = WriteFile(pipe, slice.as_ptr(), chunk_len, &mut written, &mut ov);
+                if ok == 0 {
+                    let err = GetLastError();
+                    if err == ERROR_IO_PENDING {
+                        let rem = deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .min(u32::MAX as u128) as u32;
+                        if rem == 0 || WaitForSingleObject(ev, rem) != WAIT_OBJECT_0 {
+                            let _ = CancelIoEx(pipe, &ov);
+                            CloseHandle(ev);
+                            return Err("Timed out writing reply to pipe client".into());
+                        }
+                        if GetOverlappedResult(pipe, &ov, &mut written, 0) == 0 {
+                            let ov_err = GetLastError();
+                            CloseHandle(ev);
+                            return Err(format!("GetOverlappedResult(write) failed: {ov_err}"));
+                        }
+                    } else {
+                        CloseHandle(ev);
+                        return Err(format!("WriteFile failed: {err}"));
+                    }
+                }
+                if written == 0 {
+                    CloseHandle(ev);
+                    return Err("WriteFile returned zero bytes".into());
+                }
+                offset += written as usize;
+            }
+            CloseHandle(ev);
+            Ok(())
+        }
+    }
+
     fn handle_pipe_connection(pipe: HANDLE, manifest: &HelperManifest) {
         let auth_res = verify_pipe_client_authorization(pipe, manifest);
         let reply = match auth_res {
@@ -1956,16 +2497,14 @@ mod win_helper {
             },
         };
 
+        if let Ok(mut json_line) = serde_json::to_string(&reply) {
+            json_line.push('\n');
+            let _ = write_overlapped_all(pipe, json_line.as_bytes(), 3000);
+        }
         unsafe {
-            let mut file = File::from_raw_handle(pipe as _);
-            if let Ok(json_line) = serde_json::to_string(&reply) {
-                let _ = writeln!(file, "{json_line}");
-                let _ = file.flush();
-            }
-            let raw_h = file.as_raw_handle() as HANDLE;
-            let _ = FlushFileBuffers(raw_h);
-            let _ = DisconnectNamedPipe(raw_h);
-            drop(file);
+            let _ = FlushFileBuffers(pipe);
+            let _ = DisconnectNamedPipe(pipe);
+            let _ = CloseHandle(pipe);
         }
     }
 
@@ -2238,5 +2777,110 @@ mod tests {
         assert!(!sanitized.contains("calc.exe"));
         assert!(sanitized.contains("sutemi-tun0"));
         assert!(sanitized.contains("1500"));
+    }
+
+    #[test]
+    fn sanitize_core_config_strips_dangerous_filesystem_and_ui_fields() {
+        let sb_dirty = r#"{
+          "log": { "level": "warn", "output": "C:\\Windows\\Temp\\pwn.log" },
+          "experimental": {
+            "cache_file": { "enabled": true, "path": "C:\\evil.db" },
+            "clash_api": {
+              "external_controller": "127.0.0.1:9090",
+              "external_ui": "C:\\ui",
+              "external_ui_download_url": "https://evil.example/ui.zip"
+            }
+          },
+          "route": {
+            "rule_set": [
+              { "tag": "local-evil", "type": "local", "path": "C:\\rules.srs" },
+              { "tag": "remote-ok", "type": "remote", "url": "https://example.com/r.srs" }
+            ]
+          },
+          "inbounds": [{
+            "type": "tun",
+            "interface_name": "sutemi-tun0",
+            "tls": { "certificate_path": "C:\\c.pem", "key_path": "C:\\k.pem" }
+          }],
+          "outbounds": [{
+            "type": "vless",
+            "server": "1.2.3.4",
+            "server_port": 443,
+            "tls": { "enabled": true, "certificate_path": "C:\\oc.pem", "key_path": "C:\\ok.pem" }
+          }]
+        }"#;
+        let sb_clean: Value = serde_json::from_str(
+            &validate_and_sanitize_core_config(CoreKind::SingBox, false, sb_dirty)
+                .expect("sing-box sanitized"),
+        )
+        .expect("json");
+        assert!(sb_clean["log"].get("output").is_none());
+        assert!(sb_clean["experimental"].get("cache_file").is_none());
+        assert!(sb_clean["experimental"]["clash_api"].get("external_ui").is_none());
+        assert!(sb_clean["experimental"]["clash_api"]
+            .get("external_ui_download_url")
+            .is_none());
+        let rs = sb_clean["route"]["rule_set"].as_array().expect("rule_set array");
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0]["tag"], "remote-ok");
+        assert!(sb_clean["inbounds"][0]["tls"].get("certificate_path").is_none());
+        assert!(sb_clean["inbounds"][0]["tls"].get("key_path").is_none());
+        assert!(sb_clean["outbounds"][0]["tls"].get("certificate_path").is_none());
+        assert!(sb_clean["outbounds"][0]["tls"].get("key_path").is_none());
+
+        let xr_dirty = r#"{
+          "log": { "loglevel": "warning", "access": "C:\\a.log", "error": "C:\\e.log" },
+          "api": { "tag": "api", "services": ["StatsService"] },
+          "inbounds": [{ "protocol": "socks", "listen": "127.0.0.1", "port": 1080 }],
+          "outbounds": [{ "protocol": "freedom" }]
+        }"#;
+        let xr_clean: Value = serde_json::from_str(
+            &validate_and_sanitize_core_config(CoreKind::Xray, true, xr_dirty)
+                .expect("xray sanitized"),
+        )
+        .expect("json");
+        assert!(xr_clean.get("api").is_none());
+        assert!(xr_clean["log"].get("access").is_none());
+        assert!(xr_clean["log"].get("error").is_none());
+    }
+
+    #[test]
+    fn uac_install_args_strip_trailing_backslash_and_reject_quotes() {
+        let args = format_uac_install_args(
+            "S-1-5-21-1000-2000-3000-1001",
+            r"C:\Users\Alice\AppData\Local\Sutemi\runtime\core\",
+        )
+        .expect("valid args");
+        assert!(args.ends_with(r#"--source-dir "C:\Users\Alice\AppData\Local\Sutemi\runtime\core""#));
+        assert!(format_uac_install_args("not-a-sid", r"C:\Sutemi").is_err());
+        assert!(format_uac_install_args("S-1-5-21-1000-2000-3000-1001", r#"C:\Bad"Dir"#).is_err());
+
+        let root_args =
+            format_uac_install_args("S-1-5-21-1000-2000-3000-1001", r"C:\").expect("root ok");
+        assert!(root_args.ends_with(r#"--source-dir "C:\\""#));
+    }
+
+    #[test]
+    fn sc_create_bin_raw_arg_preserves_inner_quotes_for_spaces() {
+        let raw = build_sc_create_bin_raw_arg(
+            r"C:\Program Files\Sutemi\Helper\SutemiHelperService.exe",
+        )
+        .expect("valid raw arg");
+        assert_eq!(
+            raw,
+            r#"binPath= "\"C:\Program Files\Sutemi\Helper\SutemiHelperService.exe\" --service""#
+        );
+        assert!(build_sc_create_bin_raw_arg(r#"C:\Bad"Path\a.exe"#).is_err());
+    }
+
+    #[test]
+    fn select_last_install_log_line_prefers_error_line() {
+        let log = "\
+[2026-12-18 12:00:00.000] START SutemiHelper elevated installer
+[2026-12-18 12:00:01.000] ERROR: sc.exe create failed (exit=Some(87))
+[2026-12-18 12:00:01.001] cleanup done
+";
+        let picked = select_last_install_log_line(log).expect("line");
+        assert!(picked.contains("ERROR: sc.exe create failed"));
     }
 }

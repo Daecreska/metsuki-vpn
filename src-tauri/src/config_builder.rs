@@ -17,9 +17,17 @@ pub const AI_DOMAINS: &[&str] = &[
     "auth0.openai.com",
     "anthropic.com",
     "claude.ai",
+    "claude.com",
     "gemini.google.com",
+    "gemini.gstatic.com",
     "aistudio.google.com",
+    "deepmind.google",
     "generativelanguage.googleapis.com",
+    "googleapis.com",
+    "accounts.google.com",
+    "googleusercontent.com",
+    "challenges.cloudflare.com",
+    "sora.com",
     "ai.google.dev",
     "perplexity.ai",
     "cursor.sh",
@@ -28,6 +36,16 @@ pub const AI_DOMAINS: &[&str] = &[
     "huggingface.co",
     "x.ai",
     "grok.com",
+];
+
+pub const TUN_ROUTE_EXCLUDE_CIDRS: &[&str] = &[
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
 ];
 
 pub const SMART_BYPASS_DOMAIN_SUFFIXES: &[&str] = &[".ru", ".by", ".kz", ".local"];
@@ -97,6 +115,54 @@ pub fn singbox_uses_auto_stack(version_str: &str) -> bool {
         parse_semver_pair(version_str),
         Some((major, minor)) if major > 1 || (major == 1 && minor >= 13)
     )
+}
+
+/// Chooses the sing-box TUN stack (`"mixed"` when explicitly preferred and supported, else `"gvisor"`).
+pub fn resolve_tun_stack(version_str: &str, prefer_mixed: bool) -> &'static str {
+    if prefer_mixed && !singbox_uses_auto_stack(version_str) {
+        "mixed"
+    } else {
+        "gvisor"
+    }
+}
+
+/// Prepares a sing-box 1.13+ `endpoints` WireGuard entry from a legacy WireGuard outbound object.
+pub fn wireguard_outbound_to_endpoint_1_13(outbound: &Value) -> Option<Value> {
+    let obj = outbound.as_object()?;
+    if obj.get("type").and_then(|v| v.as_str()) != Some("wireguard") {
+        return None;
+    }
+    let server = obj.get("server")?.as_str()?;
+    let port = obj.get("server_port")?.as_u64()? as u16;
+    let peer_pub = obj.get("peer_public_key")?.as_str()?;
+    let mut peer = Map::new();
+    peer.insert("address".into(), json!(server));
+    peer.insert("port".into(), json!(port));
+    peer.insert("public_key".into(), json!(peer_pub));
+    if let Some(psk) = obj.get("pre_shared_key") {
+        peer.insert("pre_shared_key".into(), psk.clone());
+    }
+    if let Some(res) = obj.get("reserved") {
+        peer.insert("reserved".into(), res.clone());
+    }
+    peer.insert("allowed_ips".into(), json!(["0.0.0.0/0", "::/0"]));
+
+    let mut ep = Map::new();
+    ep.insert("type".into(), json!("wireguard"));
+    if let Some(tag) = obj.get("tag") {
+        ep.insert("tag".into(), tag.clone());
+    }
+    if let Some(addr) = obj.get("local_address") {
+        ep.insert("address".into(), addr.clone());
+    }
+    if let Some(priv_k) = obj.get("private_key") {
+        ep.insert("private_key".into(), priv_k.clone());
+    }
+    if let Some(mtu) = obj.get("mtu") {
+        ep.insert("mtu".into(), mtu.clone());
+    }
+    ep.insert("peers".into(), json!([Value::Object(peer)]));
+    Some(Value::Object(ep))
 }
 
 pub fn singbox_uses_new_dns(version_str: &str) -> bool {
@@ -674,8 +740,9 @@ pub fn build_singbox_config_with_opts(
         tun.insert("mtu".into(), json!(mtu));
         tun.insert("auto_route".into(), json!(true));
         tun.insert("strict_route".into(), json!(true));
+        tun.insert("route_exclude_address".into(), json!(TUN_ROUTE_EXCLUDE_CIDRS));
         if !singbox_uses_auto_stack(singbox_version) {
-            tun.insert("stack".into(), json!("gvisor"));
+            tun.insert("stack".into(), json!(resolve_tun_stack(singbox_version, false)));
         }
         inbounds.push(Value::Object(tun));
     }
@@ -750,7 +817,8 @@ pub fn build_singbox_config_with_opts(
     let config = json!({
         "log": {
             "level": "info",
-            "timestamp": true
+            "timestamp": true,
+            "disable_color": true
         },
         "dns": dns,
         "inbounds": inbounds,
@@ -957,7 +1025,7 @@ pub fn build_probe_singbox_config_with_opts(
     }
 
     json!({
-        "log": { "level": "warn", "timestamp": false },
+        "log": { "level": "warn", "timestamp": false, "disable_color": true },
         "dns": {
             "servers": [build_probe_dns_server(singbox_version)],
             "strategy": "ipv4_only"
@@ -1002,8 +1070,9 @@ pub fn build_xray_tun_bridge_singbox_config(
     tun.insert("mtu".into(), json!(mtu));
     tun.insert("auto_route".into(), json!(true));
     tun.insert("strict_route".into(), json!(true));
+    tun.insert("route_exclude_address".into(), json!(TUN_ROUTE_EXCLUDE_CIDRS));
     if !singbox_uses_auto_stack(singbox_version) {
-        tun.insert("stack".into(), json!("gvisor"));
+        tun.insert("stack".into(), json!(resolve_tun_stack(singbox_version, false)));
     }
 
     let inbounds = vec![
@@ -1096,7 +1165,7 @@ pub fn build_xray_tun_bridge_singbox_config(
     );
 
     json!({
-        "log": { "level": "info", "timestamp": true },
+        "log": { "level": "info", "timestamp": true, "disable_color": true },
         "dns": dns,
         "inbounds": inbounds,
         "outbounds": outbounds,
@@ -1430,7 +1499,15 @@ pub fn build_xray_config_with_opts(
     xray_version: &str,
 ) -> Result<Value, String> {
     let valid_bridge = bridge_profile.filter(|b| b.id != profile.id);
-    let frag_enabled = prefs.leak_guard.dpi_bypass_fragment;
+    let dial_target = valid_bridge.unwrap_or(profile);
+    let dial_is_reality = dial_target
+        .singbox_outbound
+        .get("tls")
+        .and_then(|t| t.get("reality"))
+        .and_then(|r| r.get("enabled"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let frag_enabled = prefs.leak_guard.dpi_bypass_fragment && !dial_is_reality;
     let frag_tag = if frag_enabled {
         Some("fragment-out")
     } else {
@@ -1534,6 +1611,13 @@ pub fn build_xray_config_with_opts(
         }));
     }
 
+    // Place internal DNS module rule BEFORE any routing mode catch-all (e.g. ai_only tcp,udp -> direct)
+    rules.push(json!({
+        "type": "field",
+        "inboundTag": ["dns-module"],
+        "outboundTag": TAG_MAIN_TUNNEL
+    }));
+
     match normalize_routing_mode(&prefs.routing_mode).as_str() {
         "smart_bypass" => {
             rules.push(json!({
@@ -1559,12 +1643,6 @@ pub fn build_xray_config_with_opts(
         _ => {}
     }
 
-    rules.push(json!({
-        "type": "field",
-        "inboundTag": ["dns-module"],
-        "outboundTag": TAG_MAIN_TUNNEL
-    }));
-
     let primary_dns = if prefs.leak_guard.force_doh {
         let custom = prefs.leak_guard.doh_url.trim();
         if custom.is_empty() {
@@ -1576,6 +1654,12 @@ pub fn build_xray_config_with_opts(
         "1.1.1.1"
     };
     let mut dns_servers: Vec<Value> = vec![json!(primary_dns)];
+    if normalize_routing_mode(&prefs.routing_mode) == "smart_bypass" {
+        dns_servers.push(json!({
+            "address": "localhost",
+            "domains": ["domain:ru", "domain:by", "domain:kz", "domain:local"]
+        }));
+    }
     for p in std::iter::once(profile).chain(valid_bridge) {
         let proxy_host = p.address.trim().trim_matches(|c| c == '[' || c == ']');
         if !proxy_host.is_empty() && proxy_host.parse::<IpAddr>().is_err() {
@@ -1851,5 +1935,90 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg_aggressive["outbounds"][0]["interrupt_exist_connections"], true);
+    }
+
+    #[test]
+    fn xray_ai_only_places_dns_module_rule_before_catch_all_and_skips_reality_fragment() {
+        let reality = into_server_profile(
+            1,
+            1,
+            parse_single_uri("vless://11111111-1111-1111-1111-111111111111@vpn.example.com:443?security=reality&pbk=pub123&sid=a1b2&sni=example.com#Reality").unwrap(),
+            Some(25),
+        );
+        let mut prefs = AppPreferences::default();
+        prefs.routing_mode = "ai_only".to_string();
+        prefs.leak_guard.dpi_bypass_fragment = true;
+
+        let cfg = build_xray_config_with_opts(&reality, &prefs, 10808, None, None, "1.8.24")
+            .expect("xray config");
+        let rules = cfg["routing"]["rules"].as_array().expect("rules array");
+        let dns_idx = rules
+            .iter()
+            .position(|r| {
+                r.get("inboundTag")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().any(|t| t == "dns-module"))
+                    .unwrap_or(false)
+            })
+            .expect("dns-module rule present");
+        let catch_all_idx = rules
+            .iter()
+            .position(|r| r.get("network").and_then(|v| v.as_str()) == Some("tcp,udp"))
+            .expect("ai_only catch-all rule present");
+        assert!(dns_idx < catch_all_idx, "dns-module rule must precede catch-all direct rule");
+
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds");
+        assert!(!outbounds.iter().any(|o| o["tag"] == "fragment-out"));
+
+        prefs.routing_mode = "smart_bypass".to_string();
+        let sb_cfg = build_xray_config_with_opts(&reality, &prefs, 10808, None, None, "1.8.24")
+            .expect("smart_bypass xray config");
+        let servers = sb_cfg["dns"]["servers"].as_array().expect("dns servers");
+        assert!(servers.iter().any(|s| {
+            s.get("address").and_then(|v| v.as_str()) == Some("localhost")
+                && s.get("domains")
+                    .and_then(|d| d.as_array())
+                    .map(|a| a.iter().any(|x| x == "domain:ru"))
+                    .unwrap_or(false)
+        }));
+    }
+
+    #[test]
+    fn singbox_configs_disable_ansi_log_colors() {
+        let vless = into_server_profile(
+            1,
+            1,
+            parse_single_uri("vless://11111111-1111-1111-1111-111111111111@vpn.example.com:443?security=tls&sni=vpn.example.com#TLS").unwrap(),
+            Some(30),
+        );
+        let prefs = AppPreferences::default();
+        let (main_cfg, _) = build_singbox_config_with_opts(
+            &[vless.clone()],
+            1,
+            &prefs,
+            10808,
+            19090,
+            "sec",
+            false,
+            "1.11.15",
+        )
+        .expect("main config");
+        assert_eq!(main_cfg["log"]["disable_color"], true);
+
+        let probe_cfg =
+            build_probe_singbox_config_with_opts(&[vless.clone()], Some(10809), 19091, "sec", "1.11.15");
+        assert_eq!(probe_cfg["log"]["disable_color"], true);
+
+        let bridge_cfg = build_xray_tun_bridge_singbox_config(
+            &vless,
+            None,
+            &prefs,
+            10810,
+            10808,
+            19092,
+            "sec",
+            "1.11.15",
+        );
+        assert_eq!(bridge_cfg["log"]["disable_color"], true);
     }
 }

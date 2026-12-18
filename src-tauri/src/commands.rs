@@ -6,7 +6,8 @@ use crate::cdn_optimizer::{
 use crate::core_manager::{is_process_elevated, push_log, relaunch_as_admin};
 use crate::country::country_tier_score;
 use crate::helper_service::{
-    ensure_helper_started_if_installed, install_helper_service_with_uac, query_helper_status,
+    ensure_helper_started_if_installed, helper_install_log_mtime, install_helper_service_with_uac,
+    query_helper_status, read_last_helper_install_log_line,
 };
 use crate::network_doctor::run_network_doctor;
 use crate::network_probe::{race_top_candidates, run_latency_scan, run_speed_ip_scan};
@@ -292,11 +293,28 @@ pub async fn app_set_core(
         }
     };
 
+    let mut summary: Option<String> = None;
     if let Some(id) = running_id {
+        if kind == CoreKind::Xray {
+            let active_proto = {
+                let p = engine.persisted.lock().await;
+                p.profiles
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.protocol.to_ascii_uppercase())
+            };
+            if let Some(proto) = active_proto {
+                if matches!(proto.as_str(), "HY2" | "HYSTERIA2" | "TUIC" | "WIREGUARD" | "WG") {
+                    summary = Some(format!(
+                        "Default core set to Xray-core, but active {proto} node stays on sing-box (unsupported by Xray-core)"
+                    ));
+                }
+            }
+        }
         engine.connect_locked(id).await?;
     }
 
-    let snap = engine.build_snapshot(None).await;
+    let snap = engine.build_snapshot(summary).await;
     let _ = app.emit("app:state-changed", &snap);
     Ok(snap)
 }
@@ -1544,33 +1562,55 @@ pub async fn app_install_helper_service(
     app: AppHandle,
     engine: State<'_, Arc<SharedEngine>>,
 ) -> Result<FullSnapshot, String> {
+    let pre_log_mtime = helper_install_log_mtime();
     install_helper_service_with_uac()?;
 
-    for _ in 0..15 {
+    let mut fresh_error_line: Option<String> = None;
+    for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(300)).await;
         if query_helper_status().1 {
             break;
+        }
+        if let Some(line) = read_last_helper_install_log_line(pre_log_mtime) {
+            if line.contains("ERROR:") || line.contains("FAILED:") {
+                fresh_error_line = Some(line);
+                break;
+            }
         }
     }
 
     engine.probe_core_environment().await;
     let (installed, running) = query_helper_status();
-    push_log(
-        &engine.logs,
-        format!(
-            "SutemiHelper service status after install: installed={installed}, running={running}"
-        ),
+    let log_detail = fresh_error_line
+        .or_else(|| read_last_helper_install_log_line(pre_log_mtime))
+        .or_else(|| read_last_helper_install_log_line(None));
+
+    if running {
+        push_log(
+            &engine.logs,
+            format!(
+                "SutemiHelper service status after install: installed={installed}, running={running}"
+            ),
+        );
+        let snap = engine
+            .build_snapshot(Some(
+                "SutemiHelper Windows Service installed and running — TUN & WFP ready without UAC"
+                    .into(),
+            ))
+            .await;
+        let _ = app.emit("app:state-changed", &snap);
+        return Ok(snap);
+    }
+
+    let detail = log_detail.unwrap_or_else(|| {
+        "no installer log written (UAC prompt may have been cancelled or blocked before launch)"
+            .to_string()
+    });
+    let err_msg = format!(
+        "SutemiHelper service failed to start (installed={installed}, running={running}): {detail}"
     );
-
-    let summary = if running {
-        Some("SutemiHelper Windows Service installed and running — TUN & WFP ready without UAC".into())
-    } else if installed {
-        Some("SutemiHelper Windows Service registered (starting up)".into())
-    } else {
-        None
-    };
-
-    let snap = engine.build_snapshot(summary).await;
+    push_log(&engine.logs, &err_msg);
+    let snap = engine.build_snapshot(Some(err_msg.clone())).await;
     let _ = app.emit("app:state-changed", &snap);
-    Ok(snap)
+    Err(err_msg)
 }

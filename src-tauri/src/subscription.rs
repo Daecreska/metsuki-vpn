@@ -20,7 +20,7 @@ const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const FETCH_TIMEOUT_SECS: u64 = 12;
 
-async fn validate_public_url(raw: &str) -> Result<Url, String> {
+async fn validate_public_url(raw: &str) -> Result<(Url, Vec<std::net::SocketAddr>), String> {
     let url = Url::parse(raw).map_err(|e| format!("Invalid subscription URL: {e}"))?;
     match url.scheme() {
         "http" | "https" => {}
@@ -42,35 +42,41 @@ async fn validate_public_url(raw: &str) -> Result<Url, String> {
     .map_err(|_| format!("DNS lookup timed out for {host}"))?
     .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
 
-    let mut any_addr = false;
+    let mut validated: Vec<std::net::SocketAddr> = Vec::new();
     for sock in addrs {
-        any_addr = true;
         if is_blocked_ip(sock.ip()) {
             return Err(format!(
-                "Blocked SSRF target IP {} for subscription host {host}",
+                "Blocked private/local target IP {} for subscription host {host}",
                 sock.ip()
             ));
         }
+        validated.push(sock);
     }
-    if !any_addr {
+    if validated.is_empty() {
         return Err(format!("Could not resolve IP address for {host}"));
     }
 
-    Ok(url)
+    Ok((url, validated))
 }
 
 pub async fn fetch_subscription_text(raw_url: &str) -> Result<String, String> {
-    let client = Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
-        .user_agent("Sutemi/2.0 (sing-box; Tauri)")
-        .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
-
     let mut current_url = raw_url.trim().to_string();
     for _ in 0..=MAX_REDIRECTS {
-        let parsed = validate_public_url(&current_url).await?;
+        let (parsed, resolved_addrs) = validate_public_url(&current_url).await?;
+        let mut builder = Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+            .user_agent("Sutemi/2.0 (sing-box; Tauri)");
+        if let Some(host) = parsed.host_str() {
+            if host.parse::<std::net::IpAddr>().is_err() {
+                builder = builder.resolve_to_addrs(host, &resolved_addrs);
+            }
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
         let resp = client
             .get(parsed.clone())
             .send()
