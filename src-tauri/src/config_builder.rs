@@ -817,8 +817,7 @@ pub fn build_singbox_config_with_opts(
     let config = json!({
         "log": {
             "level": "info",
-            "timestamp": true,
-            "disable_color": true
+            "timestamp": true
         },
         "dns": dns,
         "inbounds": inbounds,
@@ -1025,7 +1024,7 @@ pub fn build_probe_singbox_config_with_opts(
     }
 
     json!({
-        "log": { "level": "warn", "timestamp": false, "disable_color": true },
+        "log": { "level": "warn", "timestamp": false },
         "dns": {
             "servers": [build_probe_dns_server(singbox_version)],
             "strategy": "ipv4_only"
@@ -1165,7 +1164,7 @@ pub fn build_xray_tun_bridge_singbox_config(
     );
 
     json!({
-        "log": { "level": "info", "timestamp": true, "disable_color": true },
+        "log": { "level": "info", "timestamp": true },
         "dns": dns,
         "inbounds": inbounds,
         "outbounds": outbounds,
@@ -1984,7 +1983,7 @@ mod tests {
     }
 
     #[test]
-    fn singbox_configs_disable_ansi_log_colors() {
+    fn singbox_configs_omit_unsupported_log_disable_color_field() {
         let vless = into_server_profile(
             1,
             1,
@@ -2003,11 +2002,11 @@ mod tests {
             "1.11.15",
         )
         .expect("main config");
-        assert_eq!(main_cfg["log"]["disable_color"], true);
+        assert!(main_cfg["log"].get("disable_color").is_none());
 
         let probe_cfg =
             build_probe_singbox_config_with_opts(&[vless.clone()], Some(10809), 19091, "sec", "1.11.15");
-        assert_eq!(probe_cfg["log"]["disable_color"], true);
+        assert!(probe_cfg["log"].get("disable_color").is_none());
 
         let bridge_cfg = build_xray_tun_bridge_singbox_config(
             &vless,
@@ -2019,6 +2018,6 @@ mod tests {
             "sec",
             "1.11.15",
         );
-        assert_eq!(bridge_cfg["log"]["disable_color"], true);
+        assert!(bridge_cfg["log"].get("disable_color").is_none());
     }
 }

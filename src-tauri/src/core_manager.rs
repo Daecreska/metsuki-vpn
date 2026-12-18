@@ -455,7 +455,8 @@ fn spawn_raw_child(
         cmd.current_dir(parent);
     }
 
-    cmd.stdin(Stdio::null())
+    cmd.env("NO_COLOR", "1")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -682,6 +683,7 @@ pub async fn validate_singbox_config(bin_path: &Path, config_path: &Path) -> Res
     cmd.arg("check")
         .arg("-c")
         .arg(config_path)
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

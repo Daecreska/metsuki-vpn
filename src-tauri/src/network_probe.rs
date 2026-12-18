@@ -103,9 +103,21 @@ fn filter_valid_probe_chunk<'a>(
         match validate_singbox_config(singbox_bin, cfg_path).await {
             Ok(()) => return chunk,
             Err(err) => {
+                let is_global_schema_err = {
+                    let low = err.to_ascii_lowercase();
+                    !low.contains("outbounds")
+                        && (low.contains("unknown field")
+                            || low.contains("log.")
+                            || low.contains("dns.")
+                            || low.contains("inbounds.")
+                            || low.contains("experimental."))
+                };
                 if first_err.is_none() {
                     push_log(logs, format!("Probe config check failed: {err}"));
                     *first_err = Some(err);
+                }
+                if is_global_schema_err {
+                    return Vec::new();
                 }
             }
         }
