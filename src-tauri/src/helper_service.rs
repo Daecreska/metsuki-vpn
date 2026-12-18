@@ -664,9 +664,10 @@ mod win_helper {
     };
     use windows_sys::Win32::Security::{
         EqualSid, GetAce, GetAclInformation, GetFileSecurityW, GetSecurityDescriptorDacl,
-        GetTokenInformation, SetFileSecurityW, TokenUser, AclSizeInformation, ACCESS_ALLOWED_ACE,
-        ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        GetTokenInformation, RevertToSelf, SetFileSecurityW, TokenUser, AclSizeInformation,
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FlushFileBuffers, GetFileAttributesW, ReadFile, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -675,7 +676,7 @@ mod win_helper {
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-        ImpersonateNamedPipeClient, RevertToSelf, WaitNamedPipeW, PIPE_READMODE_BYTE,
+        ImpersonateNamedPipeClient, WaitNamedPipeW, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Services::{
