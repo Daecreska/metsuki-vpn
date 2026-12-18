@@ -820,7 +820,7 @@ mod win_helper {
     use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader, Write};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::os::windows::io::FromRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::ptr::{null, null_mut};
@@ -2003,7 +2003,7 @@ mod win_helper {
             }
             let mut file = File::from_raw_handle(handle as _);
             let mut buf = Vec::with_capacity(size.min(MAX_CONFIG_FILE_BYTES) as usize);
-            file.by_ref()
+            std::io::Read::by_ref(&mut file)
                 .take(MAX_CONFIG_FILE_BYTES + 1)
                 .read_to_end(&mut buf)
                 .map_err(|e| format!("Failed reading config '{}': {e}", path.display()))?;
